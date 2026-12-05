@@ -1,3 +1,4 @@
+const repairLines = require('./repairLines');
 const { pool } = require('../config/db');
 const cajaService = require('./cajaService');
 
@@ -85,7 +86,9 @@ function validateQuickOrder(data) {
 }
 
 async function createQuickOrder(data, usuarioId, negocioId = null) {
-  const order = validateQuickOrder(data);
+  const lines = repairLines.parse(data);
+  const base = lines?.length ? repairLines.cents(data.costo_estimado ?? 0) : null;
+  const order = validateQuickOrder(base === null ? data : {...data,costo_estimado:repairLines.money(base+repairLines.sum(lines))});
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
@@ -132,10 +135,11 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
        lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18) RETURNING *`,
     [folio, cliente.id, usuarioId, order.deviceType, order.brand, order.model, order.color,
-      order.falla_reportada, order.servicio_solicitado, order.costo_estimado, order.costo_estimado || 0,
+      order.falla_reportada, order.servicio_solicitado, order.costo_estimado, base === null ? order.costo_estimado || 0 : base/100,
       order.anticipo, order.costo_estimado === null, order.costo_estimado === null ? 'Pendiente de presupuesto' : null,
       order.lock_type, order.lock_pin, order.lock_pass, order.lock_pattern]);
     const created = result.rows[0];
+    if(lines?.length) await repairLines.insert(db,created.id,usuarioId,lines);
     if (order.inspeccion_obs || order.acc_otro_text) {
       await db.query('UPDATE ordenes_servicio SET otros_insp = $1, accesorios_otros = $2 WHERE id = $3',
         [order.inspeccion_obs, order.acc_otro_text, created.id]);

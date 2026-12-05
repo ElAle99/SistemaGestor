@@ -1,3 +1,5 @@
+const repairLines = require('./repairLines');
+const {withAtomicClient, hasAtomicClient} = require('../config/tenantContext');
 // services/ordenService.js - Capa de Servicio (PostgreSQL vía config/db.js)
 
 const { pool } = require('../config/db');
@@ -1046,7 +1048,79 @@ async function getOrdenByFolio(folio) {
   return formatOrderResponse(o, historial.rows, evidencias, refacciones);
 }
 
+async function orderTransaction(action) {
+  if (hasAtomicClient()) return action();
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const result = await withAtomicClient(db, action);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+async function replaceRepairLines(id, data, actor) {
+  const lines = repairLines.parse(data, {existing:true});
+  if (!lines) throw repairLines.invalid('Falta la lista de reparaciones.');
+  return orderTransaction(async () => {
+    const result = await pool.query(
+      'SELECT estado, estado_pago, costo_estimado, costo_real, anticipo FROM ordenes_servicio WHERE negocio_id=app_tenant_id() AND id=$1 FOR UPDATE',
+      [id]
+    );
+    const order = result.rows[0];
+    if (!order) return null;
+    if (order.estado_pago === 'Pagado' || ['Entregado','Cancelado'].includes(order.estado)) {
+      throw repairLines.invalid('No se puede cambiar el precio de una orden pagada, entregada o cancelada.');
+    }
+    const {rows: before} = await pool.query(
+      'SELECT id, precio, descripcion FROM orden_reparaciones_adicionales WHERE negocio_id=app_tenant_id() AND orden_id=$1',
+      [id]
+    );
+    const existing = new Map(before.map(row=>[String(row.id),row]));
+    if (lines.some(row=>row.id!==null && !existing.has(String(row.id)))) throw repairLines.invalid('La partida no pertenece a esta orden.');
+    const delta = repairLines.sum(lines) - repairLines.sum(before);
+    const estimated = repairLines.money(repairLines.cents(order.costo_estimado || 0) + delta);
+    const actual = order.costo_real == null ? null : repairLines.money(repairLines.cents(order.costo_real) + delta);
+    if (repairLines.cents(order.anticipo || 0) > repairLines.cents(actual ?? estimated)) {
+      throw repairLines.invalid('El total no puede quedar por debajo del anticipo registrado.');
+    }
+    const remaining = new Set(lines.filter(row=>row.id!==null).map(row=>String(row.id)));
+    for (const row of before) {
+      if (!remaining.has(String(row.id))) await pool.query(
+        'DELETE FROM orden_reparaciones_adicionales WHERE negocio_id=app_tenant_id() AND orden_id=$1 AND id=$2',[id,row.id]);
+    }
+    for (const row of lines) {
+      if (row.id===null) continue;
+      const previous=existing.get(String(row.id));
+      if(previous.descripcion===row.descripcion && Number(previous.precio)===row.precio) continue;
+      await pool.query(
+        'UPDATE orden_reparaciones_adicionales SET descripcion=$1, precio=$2 WHERE negocio_id=app_tenant_id() AND orden_id=$3 AND id=$4',
+        [row.descripcion,row.precio,id,row.id]);
+    }
+    await repairLines.insert(pool,id,actor,lines.filter(row=>row.id===null));
+    await pool.query(
+      'UPDATE ordenes_servicio SET costo_estimado=$1,costo_real=$2,fecha_actualizacion=CURRENT_TIMESTAMP WHERE negocio_id=app_tenant_id() AND id=$3',
+      [estimated,actual,id]
+    );
+    await pool.query(
+      'INSERT INTO historial_estados (orden_id, estado, usuario_id, comentario) VALUES ($1,$2,$3,$4)',
+      [id,order.estado,actor,'Partidas de reparacion actualizadas.']
+    );
+    return getOrdenById(id);
+  });
+}
+
 async function createOrden(data) {
+  const lines = repairLines.parse(data);
+  return lines === null ? createOrderRecord(data) : orderTransaction(() => createOrderRecord(data, lines));
+}
+
+async function createOrderRecord(data, lines = null) {
   const nombreCliente = buildClientFullName(data);
   const nombresCliente = normalizeTextValue(data.clientName || data.nombre) || nombreCliente;
   const apellidoPaterno = normalizeTextValue(data.clientLastNamePaternal || data.apellido_paterno);
@@ -1099,6 +1173,14 @@ async function createOrden(data) {
   const usuarioId = data.usuario_creador_id || data.usuario_id || data.userId || 1;
   const financials = buildOrderFinancials(data);
   const anticipoAmount = normalizeMoneyValue(data.anticipo);
+  if(lines?.length){
+    const extra = repairLines.sum(lines);
+    financials.totalReparacion = repairLines.money(Math.round(financials.totalReparacion*100) + extra);
+    if(financials.costoReal !== null) financials.costoReal = repairLines.money(Math.round(financials.costoReal*100) + extra);
+    if(anticipoAmount > (financials.costoReal ?? financials.totalReparacion)){
+      throw repairLines.invalid('El anticipo no puede superar al total.');
+    }
+  }
   const anticipoMetodoPago = data.metodo_pago_anticipo || data.advancePaymentMethod || data.metodo_pago || 'Efectivo';
   if (anticipoAmount > 0) {
     await cajaService.ensurePaymentAllowed({ metodo_pago: anticipoMetodoPago, monto: anticipoAmount });
@@ -1150,6 +1232,7 @@ async function createOrden(data) {
     values
   );
   const ordenId = result.rows[0].id;
+  if(lines?.length) await repairLines.insert(pool,ordenId,usuarioId,lines);
 
   await pool.query(
     'INSERT INTO historial_estados (orden_id, estado, usuario_id, comentario) VALUES ($1, $2, $3, $4)',
@@ -2333,6 +2416,7 @@ module.exports = {
   getOrdenById,
   getOrdenByFolio,
   createOrden,
+  replaceRepairLines,
   updateOrden,
   addReparacionAdicional,
   updateOrdenEstado,

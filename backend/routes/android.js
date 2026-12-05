@@ -23,7 +23,7 @@ function errorResponse(res,error){
  return res.status(error.statusCode || (error.code==='42P01'?503:500)).json({error:error.statusCode?error.message:'No se pudo completar la operación Android.'});
 }
 router.get('/capabilities',authMiddleware,async(req,res)=>{
- try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');res.json({protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true});}catch(e){errorResponse(res,e);}
+ try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');res.json({protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true,repairLines:true});}catch(e){errorResponse(res,e);}
 });
 router.get('/receipts/:id',authMiddleware,async(req,res)=>{
  try{
@@ -64,6 +64,19 @@ router.post('/operations',authMiddleware,async(req,res)=>{
    const digest=version(op);
    const previous=(await db.query('SELECT request_hash,result FROM android_sync_receipts WHERE negocio_id=app_tenant_id() AND usuario_id=$1 AND operation_id=$2',[req.user.id,op.operationId])).rows[0];
    if(previous){if(previous.request_hash!==digest)throw fail(409,'La operación ya existe con otro contenido.');return previous.result;}
+   if(op.flow==='online-first' && op.kind==='edit-repairs'){
+    if(!['Administrador','Recepcionista'].includes(req.user.rol))throw fail(403,'No puedes editar partidas.');
+    if(!Number.isSafeInteger(op.orderId) || op.orderId<=0 || !op.data || Object.keys(op.data).some(key=>key!=='partidas_reparacion'))throw fail(422,'Edicion de partidas invalida.');
+    await db.query('SELECT id FROM ordenes_servicio WHERE negocio_id=app_tenant_id() AND id=$1 FOR UPDATE',[op.orderId]);
+    const current=await orders.getOrdenById(op.orderId);
+    if(!current)throw fail(404,'Orden no encontrada.');
+    if(version(current)!==op.baseVersion)throw fail(409,'La orden cambio. Consulta nuevamente las partidas.');
+    const updated=await orders.replaceRepairLines(op.orderId,op.data,req.user.id);
+    const order={id:updated.id,negocio_id:req.user.negocio_id,folio:updated.folio};
+    const outcome={operationId:op.operationId,orderId:order.id,order,deleted:false};
+    await db.query('INSERT INTO android_sync_receipts(usuario_id,operation_id,request_hash,result) VALUES($1,$2,$3,$4::jsonb)',[req.user.id,op.operationId,digest,JSON.stringify(outcome)]);
+    return outcome;
+   }
    const onlineCreate=op.flow==='online-first' && ['create','create-full'].includes(op.kind);
    if(!onlineCreate && process.env.ANDROID_RETIRE_LEGACY_WRITES==='true')throw fail(426,'Actualiza Allfix Gestor para enviar operaciones nuevas.');
    if(onlineCreate){
@@ -78,6 +91,7 @@ router.post('/operations',authMiddleware,async(req,res)=>{
     await db.query('INSERT INTO android_sync_receipts(usuario_id,operation_id,request_hash,result) VALUES($1,$2,$3,$4::jsonb)',[req.user.id,op.operationId,digest,JSON.stringify(outcome)]);
     return outcome;
    }
+   if(op.data && Object.hasOwn(op.data,'partidas_reparacion'))throw fail(422,'Las partidas requieren una operacion online-first.');
    let current=null;
    if(op.kind!=='create'){
     if(!Number.isSafeInteger(Number(op.orderId)) || Number(op.orderId)<=0)throw fail(400,'Orden inválida.');

@@ -10,6 +10,9 @@ const router = express.Router();
 
 router.post('/rapida', authMiddleware, async (req, res) => {
   try {
+    if (Object.hasOwn(req.body,'partidas_reparacion') && !['Administrador','Recepcionista'].includes(req.user.rol)) {
+      return res.status(403).json({error:'No puedes registrar partidas.'});
+    }
     res.status(201).json(await createQuickOrder(req.body, req.user.id, scopeForUser(req.user)));
   } catch (error) {
     console.error(error);
@@ -74,6 +77,9 @@ router.get('/:id', authMiddleware, async (req, res) => {
 
 router.post('/', authMiddleware, async (req, res) => {
   try {
+    if (Object.hasOwn(req.body,'partidas_reparacion') && !['Administrador','Recepcionista'].includes(req.user.rol)) {
+      return res.status(403).json({error:'No puedes registrar partidas.'});
+    }
     req.body.usuario_creador_id = req.user.id;
     const orden = await ordenService.createOrden(req.body);
     res.status(201).json(orden);
@@ -86,7 +92,17 @@ router.post('/', authMiddleware, async (req, res) => {
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
     req.body.usuario_creador_id = req.user.id;
-    const orden = await ordenService.updateOrden(parseInt(req.params.id), req.body);
+    const id = Number(req.params.id);
+    let orden;
+    if (Object.hasOwn(req.body,'partidas_reparacion')) {
+      if (!['Administrador','Recepcionista'].includes(req.user.rol)) return res.status(403).json({error:'No puedes editar partidas.'});
+      if (!Number.isSafeInteger(id) || id<=0 || Object.keys(req.body).some(key=>!['partidas_reparacion','usuario_creador_id'].includes(key))) {
+        return res.status(422).json({error:'Envia las partidas como una edicion independiente.'});
+      }
+      orden = await ordenService.replaceRepairLines(id,req.body,req.user.id);
+    } else {
+      orden = await ordenService.updateOrden(parseInt(req.params.id),req.body);
+    }
     if (!orden) return res.status(404).json({ error: 'Orden no encontrada' });
     res.json(orden);
   } catch (error) {

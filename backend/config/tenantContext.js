@@ -75,4 +75,4 @@ function createTenantPool(nativePool) {
   };
   return api;
 }
-module.exports = { withAtomicClient, withTenant, withSystemContext, currentTenant, validTenant, createTenantPool };
+module.exports = { hasAtomicClient: () => Boolean(atomic.getStore()), withAtomicClient, withTenant, withSystemContext, currentTenant, validTenant, createTenantPool };
