@@ -54,10 +54,13 @@ async function main() {
       if(/[\r\n]/.test(text)){process.stdin.pause();try{resolve(JSON.parse(text.trim()));}catch{reject(Error('Invalid input'));}}
     });
   });
-  assert.equal(input.branchId,'br-dawn-heart-bd3sqd27');
-  assert.equal(input.branchName,'allfix-staging-offline');
+  const repairStaging = input.branchId==='br-broad-lab-bdjit8dx';
+  assert.equal(input.branchId,repairStaging?'br-broad-lab-bdjit8dx':'br-dawn-heart-bd3sqd27');
+  assert.equal(input.branchName,repairStaging?'allfix-staging-repair-lines':'allfix-staging-offline');
   assert.equal(input.production,false);
-  const endpoint={id:'ep-blue-lab-bdnti3ov',host:'ep-blue-lab-bdnti3ov.c-8.us-east-2.aws.neon.tech'};
+  const endpoint=repairStaging
+    ? {id:'ep-shiny-shape-bdkfvptb',host:'ep-shiny-shape-bdkfvptb.c-8.us-east-2.aws.neon.tech'}
+    : {id:'ep-blue-lab-bdnti3ov',host:'ep-blue-lab-bdnti3ov.c-8.us-east-2.aws.neon.tech'};
   process.env.DATABASE_URL=input.runtime;
   process.env.MIGRATION_DATABASE_URL=input.owner;
   process.env.JWT_SECRET=crypto.randomBytes(48).toString('hex');
@@ -89,7 +92,7 @@ async function main() {
   assert.equal(runtime.pathname,owner.pathname);
   safeCause='Runtime y administrador deben usar usuarios diferentes.';
   assert.notEqual(runtime.username,owner.username);
-  report('Destino verificado: allfix-staging-offline / '+endpoint.id+' / '+runtime.pathname.slice(1));
+  report('Destino verificado: '+input.branchName+' / '+endpoint.id+' / '+runtime.pathname.slice(1));
   delete process.env.ALLFIX_NEON_KEY;
   // Block config/env.js entirely, so an existing .env cannot supply alternate targets or integrations.
   const envModule = require.resolve('../config/env');
@@ -258,6 +261,63 @@ async function main() {
   assert.equal(compatible.status,200);
   assert.ok(compatible.body.version);
   assert.ok(compatible.body.order.folio);
+  if(repairStaging){
+    stage='partidas con importes';
+    assert.equal((await req('/capabilities')).body.repairLines,true);
+    const draft={...online,operationId:crypto.randomUUID(),data:{...online.data,clientName:marker+'-priced',
+      servicio_solicitado:'Cambio de pantalla',costo_estimado:800,anticipo:200,partidas_reparacion:[
+        {descripcion:'Cambio de bateria',precio:350},{descripcion:'Centro de carga',precio:250}
+      ]}};
+    // Discard the first reply and recover the previously committed operation.
+    assert.equal((await op(draft)).status,200);
+    const recovered=await req('/receipts/'+draft.operationId);
+    const orderId=recovered.body.orderId;
+    assert.equal((await op(draft)).body.orderId,orderId);
+    const initial=(await req('/orders/'+orderId)).body;
+    assert.equal(initial.order.costo_estimado,1400);
+    assert.equal(initial.order.anticipo,200);
+    assert.deepEqual(initial.order.reparaciones_adicionales.map(row=>Number(row.precio)),[350,250]);
+    const edit={operationId:crypto.randomUUID(),kind:'edit-repairs',flow:'online-first',orderId,baseVersion:initial.version,
+      data:{partidas_reparacion:[{id:initial.order.reparaciones_adicionales[0].id,descripcion:'Cambio de bateria',precio:450},{descripcion:'Altavoz',precio:100}]}};
+    assert.equal((await op(edit,b)).status,404);
+    assert.equal((await op(edit)).status,200);
+    assert.equal((await op(edit)).status,200);
+    assert.equal((await req('/receipts/'+edit.operationId)).body.orderId,orderId);
+    assert.equal((await op({...edit,operationId:crypto.randomUUID()})).status,409);
+    const final=(await request('/api/ordenes/'+orderId,undefined,a.token)).body;
+    assert.equal(Number(final.costo_real ?? final.costo_estimado),1350);
+    assert.equal(Number(final.anticipo),200);
+    assert.equal(Number(final.costo_real ?? final.costo_estimado)-Number(final.anticipo),1150);
+    const pos=await request('/api/pos/order/'+encodeURIComponent(final.folio),undefined,a.token);
+    assert.equal(pos.status,200);
+    assert.equal(pos.body.total,1350);
+    assert.equal(pos.body.anticipo,200);
+    assert.equal(pos.body.saldo_pendiente,1150);
+
+    assert.deepEqual(final.reparaciones_adicionales.map(row=>Number(row.precio)),[450,100]);
+    assert.equal(final.reparaciones_adicionales[0].id,initial.order.reparaciones_adicionales[0].id);
+    const count=(await admin.query("SELECT count(*)::int n FROM caja_movimientos WHERE negocio_id=$1 AND referencia_tipo='orden' AND referencia_id=$2",[a.id,orderId])).rows[0].n;
+    assert.equal(count,1);
+    const pricedFull={...draft,kind:'create-full',operationId:crypto.randomUUID(),data:{...draft.data,
+      clientName:marker+'-priced-full',mano_obra:800}};
+    const advancedResult=await op(pricedFull);
+    assert.equal(advancedResult.status,200);
+    const advancedDetail=(await req('/orders/'+advancedResult.body.orderId)).body.order;
+    assert.equal(Number(advancedDetail.costo_real ?? advancedDetail.costo_estimado),1400);
+    assert.equal(Number(advancedDetail.anticipo),200);
+    assert.deepEqual(advancedDetail.reparaciones_adicionales.map(row=>Number(row.precio)),[350,250]);
+    assert.deepEqual((await op(pricedFull)).body,advancedResult.body);
+    assert.equal((await admin.query("SELECT count(*)::int n FROM caja_movimientos WHERE negocio_id=$1 AND referencia_tipo='orden' AND referencia_id=$2",
+      [a.id,advancedResult.body.orderId])).rows[0].n,1);
+    const rejected={...draft,kind:'create-full',operationId:crypto.randomUUID(),data:{...draft.data,
+      clientName:marker+'-rollback',anticipo:2000}};
+    assert.equal((await op(rejected)).status,422);
+    assert.equal((await admin.query('SELECT count(*)::int n FROM clientes WHERE negocio_id=$1 AND nombre=$2',[a.id,rejected.data.clientName])).rows[0].n,0);
+    assert.equal((await req('/receipts/'+rejected.operationId)).status,404);
+    const invalid={...draft,operationId:crypto.randomUUID(),data:{...draft.data,partidas_reparacion:[{descripcion:'Invalida',precio:'1.001'}]}};
+    assert.equal((await op(invalid)).status,422);
+    report('PASS partidas 800 + 350 + 250; anticipo unico de 200; edicion 1350 / saldo 1150; aislamiento, replay y rollback');
+  }
   report('PASS editor completo y recepcion rapida con anticipo unico, recibos, web y APK anteriores');
 
 }
