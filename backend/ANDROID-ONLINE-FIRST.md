@@ -33,3 +33,17 @@ La respuesta idempotente mantiene el recibo de identidad. La aplicación
 consulta nuevamente el detalle oficial para resolver los importes actuales y
 preparar comprobantes. El validador de staging cubre el escenario de partidas
 en la rama desechable `allfix-staging-repair-lines`.
+
+## Ediciones parciales
+
+`partialOrderEdit: true` habilita el editor Android. El cliente obtiene una
+versión en `GET /api/android/orders/:id` y envía solo campos modificados
+junto con `_baseVersion` en `PUT /api/ordenes/:id`. La orden y el cliente
+asociado se bloquean durante la comprobación. Una versión obsoleta se rechaza
+con 409. La edición del cliente por separado puede aportar `_expected` con
+los valores previos de los campos editados.
+
+Los formularios completos anteriores mantienen los importes cuando la orden
+ya contiene partidas. Los cambios de precio en estas órdenes se hacen
+mediante la operación específica de partidas o el editor con versión.
+El cambio reutiliza el esquema existente.

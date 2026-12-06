@@ -81,7 +81,7 @@ router.put('/:id', authMiddleware, async (req, res) => {
     if (!cliente) return res.status(404).json({ error:'Cliente no encontrado' });
     res.json(cliente);
   } catch (error) {
-    res.status(500).json({ error: 'Error al actualizar cliente' });
+    res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'Error al actualizar cliente' });
   }
 });
 
