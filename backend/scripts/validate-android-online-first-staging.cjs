@@ -128,8 +128,8 @@ async function main() {
   checkpoint('enlace-loopback','El servidor no esta limitado a 127.0.0.1; ejecucion rechazada.');
   assert.equal(server.address().address,'127.0.0.1');
   const origin='http://127.0.0.1:'+server.address().port;
-  const request=async(route,body,token)=>{
-    const r=await fetch(origin+route,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+  const request=async(route,body,token,method=body===undefined?'GET':'POST')=>{
+    const r=await fetch(origin+route,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
     return {status:r.status,body:await r.json()};
   };
   checkpoint('salud-backend-local','El backend local no confirmo disponibilidad de la base mediante healthz.');
@@ -277,8 +277,50 @@ async function main() {
     assert.equal(initial.order.costo_estimado,1400);
     assert.equal(initial.order.anticipo,200);
     assert.deepEqual(initial.order.reparaciones_adicionales.map(row=>Number(row.precio)),[350,250]);
-    const edit={operationId:crypto.randomUUID(),kind:'edit-repairs',flow:'online-first',orderId,baseVersion:initial.version,
-      data:{partidas_reparacion:[{id:initial.order.reparaciones_adicionales[0].id,descripcion:'Cambio de bateria',precio:450},{descripcion:'Altavoz',precio:100}]}};
+    const path='/api/ordenes/'+orderId;
+    const identity=initial.order.clientId;
+    const legacy=await request(path,{clientName:marker+' rename',costo_estimado:1400,mano_obra:800,costo_refaccion:0,
+      refacciones:[],costo_real:null,anticipo:200},a.token,'PUT');
+    assert.equal(legacy.status,200);
+    assert.equal(legacy.body.costo_estimado,1400);
+    assert.equal(legacy.body.anticipo,200);
+    assert.equal(legacy.body.clientId,identity);
+    assert.equal(legacy.body.folio,initial.order.folio);
+    assert.deepEqual(legacy.body.reparaciones_adicionales,initial.order.reparaciones_adicionales);
+    assert.equal((await request(path,{model:'Stale edit',_baseVersion:initial.version},a.token,'PUT')).status,409);
+    assert.equal((await request(path,{model:'Tenant B'},b.token,'PUT')).status,404);
+    const snapshot=(await req('/orders/'+orderId)).body;
+    const equipment=await request(path,{model:'Corrected model',_baseVersion:snapshot.version},a.token,'PUT');
+    assert.equal(equipment.status,200);
+    assert.equal(equipment.body.model,'Corrected model');
+    assert.equal(equipment.body.costo_estimado,1400);
+    assert.deepEqual(equipment.body.reparaciones_adicionales,initial.order.reparaciones_adicionales);
+    const customerPath='/api/clientes/'+identity;
+    assert.equal((await request(customerPath,{telefono:'9835550101'},a.token,'PUT')).status,200);
+    assert.equal((await request(customerPath,{telefono:'9835550102',_expected:{telefono:null}},a.token,'PUT')).status,409);
+    const explicitPrice=await request(path,{costo_real:1400},a.token,'PUT');
+    assert.equal(explicitPrice.status,200);
+    assert.equal(explicitPrice.body.costo_real,1400);
+    assert.equal(explicitPrice.body.anticipo,200);
+    assert.deepEqual(explicitPrice.body.reparaciones_adicionales,initial.order.reparaciones_adicionales);
+    const beforeRepair=(await req('/orders/'+orderId)).body;
+    assert.equal(beforeRepair.order.clientPhone,'9835550101');
+    assert.equal(beforeRepair.order.clientId,identity);
+    assert.equal(beforeRepair.order.costo_estimado,1400);
+    assert.equal(beforeRepair.order.anticipo,200);
+    assert.equal(beforeRepair.order.folio,initial.order.folio);
+    assert.deepEqual(beforeRepair.order.reparaciones_adicionales,initial.order.reparaciones_adicionales);
+    report('PASS legacy full save, partial order/client saves, stable repair IDs and concurrent conflict');
+    const registered=beforeRepair.order.reparaciones_adicionales.map(({id,descripcion,precio})=>({id,descripcion,precio}));
+    const add={operationId:crypto.randomUUID(),kind:'edit-repairs',flow:'online-first',orderId,baseVersion:beforeRepair.version,
+      data:{partidas_reparacion:[...registered,{descripcion:'Altavoz',precio:100}]}};
+    assert.equal((await op(add)).status,200);
+    const afterAdd=(await req('/orders/'+orderId)).body;
+    assert.equal(afterAdd.order.costo_estimado,1500);
+    assert.equal(afterAdd.order.costo_estimado-afterAdd.order.anticipo,1300);
+    const altavoz=afterAdd.order.reparaciones_adicionales.find(row=>row.descripcion==='Altavoz');
+    const edit={operationId:crypto.randomUUID(),kind:'edit-repairs',flow:'online-first',orderId,baseVersion:afterAdd.version,
+      data:{partidas_reparacion:[{id:initial.order.reparaciones_adicionales[0].id,descripcion:'Cambio de bateria',precio:450},{id:altavoz.id,descripcion:'Altavoz',precio:100}]}};
     assert.equal((await op(edit,b)).status,404);
     assert.equal((await op(edit)).status,200);
     assert.equal((await op(edit)).status,200);

@@ -23,7 +23,7 @@ function errorResponse(res,error){
  return res.status(error.statusCode || (error.code==='42P01'?503:500)).json({error:error.statusCode?error.message:'No se pudo completar la operación Android.'});
 }
 router.get('/capabilities',authMiddleware,async(req,res)=>{
- try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');res.json({protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true,repairLines:true});}catch(e){errorResponse(res,e);}
+ try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');res.json({protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true,repairLines:true,partialOrderEdit:true});}catch(e){errorResponse(res,e);}
 });
 router.get('/receipts/:id',authMiddleware,async(req,res)=>{
  try{

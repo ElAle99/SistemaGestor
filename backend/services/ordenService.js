@@ -782,26 +782,51 @@ async function createCliente(data) {
   return { id: result.rows[0].id, ...data };
 }
 
+const customerFields = {
+  nombre:['nombre','clientName'], apellido_paterno:['apellido_paterno','clientLastNamePaternal'],
+  apellido_materno:['apellido_materno','clientLastNameMaternal'], telefono_principal:['telefono','clientPhone'],
+  telefono_alternativo_1:['telefono_alt1','clientPhoneAlt1'], telefono_alternativo_2:['telefono_alt2','clientPhoneAlt2'],
+  telefono_alternativo_3:['telefono_alt3','clientPhoneAlt3'], correo:['email','clientEmail'],
+  direccion:['direccion','clientAddress'], contacto_preferido:['contacto_preferido','clientPreferredContact'],
+  notas:['observaciones','clientRemarks']
+};
+
 async function updateCliente(id, data) {
+  if(!Object.hasOwn(data,'_expected'))return updateCustomerFields(id,data);
+  return orderTransaction(async()=>{
+    const {rows:[before]}=await pool.query('SELECT * FROM clientes WHERE negocio_id=app_tenant_id() AND id=$1 FOR UPDATE',[id]);
+    if(!before)return null;
+    for(const [column,keys] of Object.entries(customerFields)){
+      const key=keys.find(k=>Object.hasOwn(data,k));
+      if(!key)continue;
+      const expected=data._expected?.[key];
+      const current=column==='contacto_preferido'?(before[column] || 'WhatsApp'):before[column];
+      if(!Object.hasOwn(data._expected || {},key) || normalizeTextValue(current)!==normalizeTextValue(expected)){
+        throw repairLines.invalid('El cliente cambio durante la edicion. Abre nuevamente su registro.',409);
+      }
+    }
+    return updateCustomerFields(id,data);
+  });
+}
+
+async function updateCustomerFields(id, data) {
+  const entries = Object.entries(customerFields).flatMap(([column,keys]) => {
+    const key=keys.find(key=>Object.hasOwn(data,key));
+    if (!key || (column==='contacto_preferido' && data[key]==null)) return [];
+    const value=normalizeTextValue(data[key]);
+    if(column==='nombre' && !value)throw repairLines.invalid('El nombre del cliente es obligatorio.');
+    return [[column,value]];
+  });
+  if(!entries.length){
+    const existing=await pool.query('SELECT id FROM clientes WHERE negocio_id=app_tenant_id() AND id=$1',[id]);
+    return existing.rows[0] || null;
+  }
   const result = await pool.query(
-    `UPDATE clientes SET nombre = $1, apellido_paterno = $2, apellido_materno = $3, telefono_principal = $4, telefono_alternativo_1 = $5, telefono_alternativo_2 = $6, telefono_alternativo_3 = $7, correo = $8, direccion = $9, contacto_preferido = COALESCE($10, contacto_preferido), notas = $11
-     WHERE negocio_id = app_tenant_id() AND id = $12`,
-    [
-      data.nombre || data.clientName,
-      data.apellido_paterno || data.clientLastNamePaternal || null,
-      data.apellido_materno || data.clientLastNameMaternal || null,
-      normalizeTextValue(data.telefono || data.clientPhone),
-      data.telefono_alt1 || data.clientPhoneAlt1 || null,
-      data.telefono_alt2 || data.clientPhoneAlt2 || null,
-      data.telefono_alt3 || data.clientPhoneAlt3 || null,
-      data.email || data.clientEmail || null,
-      data.direccion || data.clientAddress || null,
-      data.contacto_preferido || data.clientPreferredContact || null,
-      data.observaciones || data.clientRemarks || null,
-      id
-    ]
+    'UPDATE clientes SET '+entries.map(([column],index)=>column+'=$'+(index+1)).join(', ')+
+    ' WHERE negocio_id=app_tenant_id() AND id=$'+(entries.length+1)+' RETURNING id',
+    [...entries.map(([,value])=>value),id]
   );
-  return result.rowCount ? { id, ...data } : null;
+  return result.rowCount ? {id,...data} : null;
 }
 
 async function getClienteByTelefono(telefono) {
@@ -1275,22 +1300,52 @@ async function createOrderRecord(data, lines = null) {
 }
 
 async function updateOrden(id, data) {
+  return orderTransaction(()=>updateOrderRecord(id,data));
+}
+
+async function updateOrderRecord(id, data) {
   const oldOrderRes = await pool.query(
-    'SELECT cliente_id, estado, otros_insp, costo_estimado, costo_refaccion, mano_obra, anticipo, folio FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1',
+    'SELECT * FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE',
     [id]
   );
   if (oldOrderRes.rows.length === 0) return null;
   const oldOrder = oldOrderRes.rows[0];
   const usuarioId = data.usuario_creador_id || data.usuario_id || data.userId || 1;
-  const financials = buildOrderFinancials(data);
-  const nextAnticipo = normalizeMoneyValue(data.anticipo);
+  if(oldOrder.cliente_id)await pool.query('SELECT id FROM clientes WHERE negocio_id=app_tenant_id() AND id=$1 FOR UPDATE',[oldOrder.cliente_id]);
+  const current=await getOrdenById(id);
+  const has=key=>Object.hasOwn(data,key);
+  if(has('_baseVersion') && require('./androidSyncProtocol').version(current)!==data._baseVersion){
+    throw repairLines.invalid('La orden o el cliente cambiaron. Abre nuevamente la edicion.',409);
+  }
+  const addons=repairLines.sum(current.reparaciones_adicionales || []);
+  // Old full-form editors submit their derived base and default payment values on every save.
+  const hasAuthoritativePatch=has('_baseVersion');
+  const preserveLegacyPrices=Boolean(addons && !hasAuthoritativePatch && ['costo_estimado','mano_obra','refacciones'].every(has));
+  const partsChanged=!preserveLegacyPrices && hasOrderRefaccionesPayload(data);
+  const breakdownChanged=partsChanged || (!preserveLegacyPrices && ['mano_obra','costo_refaccion'].some(has));
+  const financials=breakdownChanged ? buildOrderFinancials({
+    costo_estimado:oldOrder.costo_estimado,
+    costo_refaccion:oldOrder.costo_refaccion,
+    mano_obra:oldOrder.mano_obra,
+    ...data
+  }) : {
+    totalReparacion:!preserveLegacyPrices && has('costo_estimado')?normalizeMoneyValue(data.costo_estimado):oldOrder.costo_estimado,
+    costoReal:!preserveLegacyPrices && has('costo_real')?data.costo_real:oldOrder.costo_real,
+    totalRefacciones:oldOrder.costo_refaccion,
+    manoObra:oldOrder.mano_obra,
+    refacciones:current.refacciones
+  };
+  if(breakdownChanged && addons)financials.totalReparacion=repairLines.money(Math.round(financials.totalReparacion*100)+addons);
+  if(breakdownChanged && !has('costo_real'))financials.costoReal=oldOrder.costo_real!==null && Number(oldOrder.costo_real)===Number(oldOrder.costo_estimado)
+    ? financials.totalReparacion : oldOrder.costo_real;
+  const nextAnticipo=!preserveLegacyPrices && has('anticipo')?normalizeMoneyValue(data.anticipo):normalizeMoneyValue(oldOrder.anticipo);
   const previousAnticipo = normalizeMoneyValue(oldOrder.anticipo);
   const anticipoDelta = Number((nextAnticipo - previousAnticipo).toFixed(2));
   const anticipoMetodoPago = data.metodo_pago_anticipo || data.metodo_pago_abono || data.advancePaymentMethod || data.metodo_pago || 'Efectivo';
   if (anticipoDelta !== 0) {
     await cajaService.ensurePaymentAllowed({ metodo_pago: anticipoMetodoPago, monto: Math.abs(anticipoDelta) });
   }
-  if (hasOrderRefaccionesPayload(data)) {
+  if (partsChanged) {
     await validateEditedOrderRefaccionesStock(id, financials.refacciones);
   }
 
@@ -1314,12 +1369,11 @@ async function updateOrden(id, data) {
     if (!Number.isNaN(parsedClientId)) clienteId = parsedClientId;
   }
 
-  if (nombreCliente || apellidoPaterno || apellidoMaterno || telefonoCliente || contactoPreferido || emailCliente || direccionCliente || observacionesCliente) {
+  if (Object.values(customerFields).some(keys=>keys.some(has)) || nombreCliente || apellidoPaterno || apellidoMaterno || telefonoCliente || contactoPreferido || emailCliente || direccionCliente || observacionesCliente) {
     if (clienteId) {
-      await pool.query(
-        `UPDATE clientes SET nombre = COALESCE($1, nombre), apellido_paterno = COALESCE($2, apellido_paterno), apellido_materno = COALESCE($3, apellido_materno), telefono_principal = COALESCE($4, telefono_principal), correo = COALESCE($5, correo), direccion = COALESCE($6, direccion), contacto_preferido = COALESCE($7, contacto_preferido), notas = COALESCE($8, notas) WHERE negocio_id = app_tenant_id() AND id = $9`,
-        [nombresCliente, apellidoPaterno, apellidoMaterno, telefonoCliente, emailCliente, direccionCliente, contactoPreferido, observacionesCliente, clienteId]
-      );
+      const customerPatch=hasAuthoritativePatch?data:Object.fromEntries(Object.entries(data).filter(([,value])=>value!==null && value!==''));
+      if(!await updateCliente(clienteId,customerPatch))throw repairLines.invalid('Cliente no disponible.');
+
     } else if (telefonoCliente) {
       const duplicate = await findDuplicateCliente({
         clientName: nombresCliente,
@@ -1345,7 +1399,8 @@ async function updateOrden(id, data) {
     }
   }
 
-  if (clienteId) {
+  if (clienteId && String(clienteId)!==String(oldOrder.cliente_id)) {
+    if(!(await pool.query('SELECT id FROM clientes WHERE negocio_id=app_tenant_id() AND id=$1',[clienteId])).rowCount)throw repairLines.invalid('Cliente no disponible.');
     await pool.query('UPDATE ordenes_servicio SET cliente_id = $1 WHERE negocio_id = app_tenant_id() AND id = $2', [clienteId, id]);
   }
 
@@ -1412,17 +1467,75 @@ async function updateOrden(id, data) {
     updates.fotografias = fotografias;
   }
 
+  const supplied = {
+    tipo_equipo:'deviceType',
+    marca:'brand',
+    modelo:'model',
+    descripcion_equipo:'deviceDescription descripcion_equipo',
+    imei1:'imei',
+    imei2:'imei2',
+    serie:'serial',
+    color:'color',
+    otros_insp:'inspeccion_obs',
+    tapa_rota:'vis_tapa vis_tapa_rota',
+    fecha_entrega_estimada:'estimatedDate',
+    estado:'status',
+    tipo_orden:'tipo_orden orderType',
+    pendiente_presupuesto:'pendiente_presupuesto tipo_orden orderType',
+    status_reason:'status_reason pendiente_presupuesto tipo_orden orderType',
+    accesorios_otros:'acc_otro acc_otro_text',
+    falla_reportada:'falla_reportada',
+    servicio_solicitado:'servicio_solicitado',
+    descripcion_falla:'descripcion_falla',
+    lock_type:'lock_type',
+    lock_pin:'lock_pin',
+    lock_pass:'lock_pass',
+    lock_pattern:'lock_pattern',
+    pantalla_rota:'vis_pantalla_rota',
+    camara_danada:'vis_camara',
+    marco_golpeado:'vis_marco',
+    humedad:'vis_humedad',
+    pantalla_manchada:'vis_pantalla_manchada',
+    pantalla_rayada:'vis_pantalla_rayada',
+    tapa_rayada:'vis_tapa_rayada',
+    lente_camara_roto:'vis_lente_camara',
+    botones_danados:'vis_botones',
+    puerto_danado:'vis_puerto',
+    no_enciende:'vis_no_enciende',
+    equipo_doblado:'vis_doblado',
+    tornillos_faltantes:'vis_tornillos',
+    accesorios_funda:'acc_funda',
+    accesorios_sim:'acc_sim',
+    accesorios_memoria:'acc_memoria',
+    accesorios_cargador:'acc_cargador',
+    accesorios_cable:'acc_cable',
+    accesorios_caja:'acc_caja',
+    accesorios_templado:'acc_templado',
+    firma_imagen:'firma_imagen',
+    sec_android:'sec_android',
+    sec_patch:'sec_patch',
+    sec_imei_orig:'sec_imei_orig',
+    sec_imei_mod:'sec_imei_mod',
+  };
+  for(const [column,fields] of Object.entries(supplied)){
+    if(!fields.split(' ').some(has))delete updates[column];
+  }
+  for(const [column,value] of Object.entries(updates)){
+    if(value===undefined || value===oldOrder[column] ||
+      (typeof value==='number' && oldOrder[column]!==null && Number(oldOrder[column])===value))delete updates[column];
+  }
+
   const updateEntries = Object.entries(updates);
   const setClause = updateEntries.map(([key], index) => `${key} = $${index + 1}`).join(', ');
-  await pool.query(
-    `UPDATE ordenes_servicio SET ${setClause} WHERE negocio_id = app_tenant_id() AND id = $${updateEntries.length + 1}`,
+  if(updateEntries.length)await pool.query(
+    `UPDATE ordenes_servicio SET fecha_actualizacion=CURRENT_TIMESTAMP, ${setClause} WHERE negocio_id = app_tenant_id() AND id = $${updateEntries.length + 1}`,
     [...updateEntries.map(([, value]) => value), id]
   );
 
   if (statusChanged || data.publicRemarks) {
     await pool.query(
       'INSERT INTO historial_estados (orden_id, estado, usuario_id, comentario) VALUES ($1, $2, $3, $4)',
-      [id, data.status, usuarioId, data.publicRemarks || 'Detalles de la orden actualizados.']
+      [id, data.status || oldOrder.estado, usuarioId, data.publicRemarks || 'Detalles de la orden actualizados.']
     );
   }
 
@@ -1470,7 +1583,7 @@ async function updateOrden(id, data) {
     });
   }
 
-  if (hasOrderRefaccionesPayload(data)) {
+  if (partsChanged) {
     await syncOrdenRefacciones(id, financials.refacciones, {
       usuarioId,
       estado: data.status || oldOrder.estado
