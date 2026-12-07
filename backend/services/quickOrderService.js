@@ -1,3 +1,4 @@
+const customerIdentity = require('./customerIdentity');
 const repairLines = require('./repairLines');
 const { pool } = require('../config/db');
 const cajaService = require('./cajaService');
@@ -99,32 +100,11 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     await db.query('LOCK TABLE ordenes_servicio IN SHARE ROW EXCLUSIVE MODE');
     if (order.anticipo > 0) await cajaService.ensurePaymentAllowed({ metodo_pago: 'Efectivo', monto: order.anticipo }, db);
 
-    let cliente;
-    if (order.clientId) {
-      const result = await db.query('SELECT * FROM clientes WHERE id = $1 AND activo = true FOR UPDATE', [order.clientId]);
-      cliente = result.rows[0];
-      if (!cliente) throw invalid('El cliente seleccionado ya no está disponible.');
-    } else if (order.clientPhone) {
-      const phone = order.clientPhone.replace(/\D/g, '');
-      const match = await db.query(`SELECT * FROM clientes WHERE activo = true AND (
-        regexp_replace(COALESCE(telefono_principal, ''), '\\D', '', 'g') = $1
-        OR regexp_replace(COALESCE(telefono_alternativo_1, ''), '\\D', '', 'g') = $1
-        OR regexp_replace(COALESCE(telefono_alternativo_2, ''), '\\D', '', 'g') = $1
-        OR regexp_replace(COALESCE(telefono_alternativo_3, ''), '\\D', '', 'g') = $1) LIMIT 1`, [phone]);
-      if (match.rows.length) throw Object.assign(new Error('Este teléfono pertenece a un cliente existente. Selecciónalo en las coincidencias.'), { statusCode: 409 });
-    }
-    if (!cliente) {
-      const result = await db.query(`INSERT INTO clientes (nombre, telefono_principal, telefono_alternativo_1)
-        VALUES ($1, $2, $3) RETURNING *`, [order.clientName, order.clientPhone, order.clientPhoneAlt1]);
-      cliente = result.rows[0];
-    } else {
-      // Keep separately stored surnames and every advanced customer field intact.
-      const fullName = [cliente.nombre, cliente.apellido_paterno, cliente.apellido_materno].filter(Boolean).join(' ');
-      if (order.clientName !== fullName || order.clientPhone !== (cliente.telefono_principal || null)) {
-        throw invalid('Selecciona nuevamente el cliente o modifica sus datos desde Clientes.');
-      }
-      await db.query('UPDATE clientes SET telefono_alternativo_1 = $1 WHERE id = $2', [order.clientPhoneAlt1, cliente.id]);
-    }
+    const selectedId = customerIdentity.selectedId(data);
+    const cliente = selectedId ? await customerIdentity.requireClient(db, selectedId) : (
+      await db.query(`INSERT INTO clientes (nombre, telefono_principal, telefono_alternativo_1)
+        VALUES ($1, $2, $3) RETURNING id`, [order.clientName, order.clientPhone, order.clientPhoneAlt1])
+    ).rows[0];
 
     const year = new Date().getFullYear();
     const allocated = await db.query('SELECT allocate_order_folio($1) AS folio', [year]);
@@ -139,6 +119,7 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
       order.anticipo, order.costo_estimado === null, order.costo_estimado === null ? 'Pendiente de presupuesto' : null,
       order.lock_type, order.lock_pin, order.lock_pass, order.lock_pattern]);
     const created = result.rows[0];
+    await customerIdentity.saveContacts(db, created.id, data);
     if(lines?.length) await repairLines.insert(db,created.id,usuarioId,lines);
     if (order.inspeccion_obs || order.acc_otro_text) {
       await db.query('UPDATE ordenes_servicio SET otros_insp = $1, accesorios_otros = $2 WHERE id = $3',

@@ -1198,7 +1198,7 @@ function findClientDuplicateFromInputs() {
         const clientFullName = normalizeClientLookupText(getClientDisplayName(client));
         const phoneMatch = phone && getClientPhones(client).includes(phone);
         const fullNameMatch = fullName && clientFullName === fullName;
-        if (phoneMatch) return { type: 'strong', reason: 'phone', client, fullNameMatch };
+        if (phoneMatch) return { type: 'possible', reason: 'phone', client, fullNameMatch };
         if (!possibleMatch && fullNameMatch) {
             possibleMatch = { type: 'possible', reason: 'name', client, fullNameMatch };
         }
@@ -1875,19 +1875,7 @@ function getClientInitials(client = {}) {
 }
 
 function getClientOrders(client = {}) {
-    const clientPhones = [
-        client.telefono,
-        client.telefono_principal,
-        client.telefono_alt1,
-        client.telefono_alt2,
-        client.telefono_alt3
-    ].map(normalizeText).filter(Boolean);
-
-    return APP_STATE.ordenes.filter(order => {
-        if (Number(order.clientId) === Number(client.id)) return true;
-        const orderPhone = normalizeText(order.clientPhone);
-        return orderPhone && clientPhones.includes(orderPhone);
-    });
+    return APP_STATE.ordenes.filter(order => order.clientId != null && String(order.clientId) === String(client.id));
 }
 
 function renderClientes() {
@@ -3280,7 +3268,11 @@ function validateOrderWizardStep(step) {
     if (step === 1) {
         const clientId = document.getElementById('order-form')?.dataset.selectedClientId || '';
         const clientName = buildClientFullName();
-        if (!clientId && !clientName) {
+        if (!clientId && !getInputValue('form-order-id') && document.querySelector('input[name=client_type]:checked')?.value === 'existing') {
+        AllfixUI.notify('Selecciona un cliente de la lista.');
+        return false;
+    }
+    if (!clientId && !clientName) {
             showOrderWizardError('Escribe el nombre del cliente o selecciona un cliente existente.', 'form-client-name');
             return false;
         }
@@ -3832,6 +3824,10 @@ function validateOrderMinimums() {
     const falla = getInputValue('form-falla-reportada').trim();
     const service = getInputValue('form-servicio-solicitado').trim();
 
+    if (!clientId && !getInputValue('form-order-id') && document.querySelector('input[name=client_type]:checked')?.value === 'existing') {
+        AllfixUI.notify('Selecciona un cliente de la lista.');
+        return false;
+    }
     if (!clientId && !clientName) {
         AllfixUI.notify('Escribe el nombre del cliente o selecciona un cliente existente.');
         document.getElementById('form-client-name')?.focus();
@@ -4104,17 +4100,10 @@ function showClientDuplicateAlert(match) {
 function checkClientDuplicateState() {
     hideClientExistingSelectedNotice();
     const form = document.getElementById('order-form');
-    const radioExisting = document.querySelector('input[name="client_type"][value="existing"]');
     const radioNew = document.querySelector('input[name="client_type"][value="new"]');
     const match = findClientDuplicateFromInputs();
 
     if (!match) {
-        hideClientDuplicateAlert();
-        return null;
-    }
-
-    if (radioExisting?.checked && (match.type === 'strong' || match.fullNameMatch)) {
-        selectExistingClient(match.client, { showNotice: true });
         hideClientDuplicateAlert();
         return null;
     }
@@ -5050,7 +5039,7 @@ async function editOrderDetails(id) {
     document.getElementById('order-form').dataset.selectedClientId = o.clientId || '';
 
     // Cargar datos del cliente si existen en el estado
-    const c = o.clientPhone ? APP_STATE.clientes.find(cli => cli.telefono === o.clientPhone || cli.telefono_principal === o.clientPhone) : null;
+    const c = o.clientId == null ? null : APP_STATE.clientes.find(cli => String(cli.id) === String(o.clientId));
     if (c) {
         populateClientInputs(c);
     }
