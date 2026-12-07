@@ -1,5 +1,5 @@
 'use strict';
-// No dotenv, CLI secrets, migrations, external HTTP backend, adb or APK access.
+// No dotenv, CLI secrets, external HTTP backend, adb or APK access.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
@@ -108,6 +108,11 @@ async function main() {
   assert.equal(identity.db,decodeURIComponent(owner.pathname.slice(1)));
   checkpoint('permisos-administrativos','La credencial administrativa no tiene SUPERUSER ni BYPASSRLS; usa el administrador autorizado de staging.');
   assert.ok(identity.rolsuper||identity.rolbypassrls);
+  if (process.argv.includes('--order-contacts')) {
+    assert.ok(repairStaging && !owner.hostname.includes('-pooler.'));
+    checkpoint('migracion-contactos', 'No pudo aplicarse la migracion de contactos en Staging.');
+    await admin.query(require('node:fs').readFileSync(path.join(__dirname,'../db/migrations/20261206_order_contacts.sql'),'utf8'));
+  }
   checkpoint('configuracion-runtime','Credencial runtime administrativa o configuracion PostgreSQL rechazada por el backend. Usa el login restringido de staging.');
   ({pool}=require('../config/db')); pool.on('error',()=>{});
   checkpoint('conexion-runtime','No se pudo conectar con runtime; revisa su credencial, red y permisos.');
@@ -277,6 +282,39 @@ async function main() {
     assert.equal(initial.order.costo_estimado,1400);
     assert.equal(initial.order.anticipo,200);
     assert.deepEqual(initial.order.reparaciones_adicionales.map(row=>Number(row.precio)),[350,250]);
+    if (process.argv.includes('--order-contacts')) {
+      stage='identidad y contactos';
+      assert.equal((await req('/capabilities')).body.customerIdentity,true);
+      const phone='5550101000';
+      const first=await request('/api/clientes',{nombre:marker+'-first',telefono:phone},a.token);
+      const second=await request('/api/clientes',{nombre:marker+'-second',telefono:phone},a.token);
+      assert.equal(first.status,201);assert.equal(second.status,201);
+      assert.notEqual(first.body.id,second.body.id);
+      const noPhone=await request('/api/clientes',{nombre:marker+'-optional'},a.token);
+      assert.equal(noPhone.status,201);
+      const make=async (fields,token=a.token)=> request('/api/ordenes/rapida',{
+        ...create.data,clientName:marker+'-third',clientPhone:phone,...fields
+      },token);
+      const selected=await make({clientId:second.body.id,clientSelection:'existing',
+        noticeName:'Familiar',noticePhone:'5550101001',deviceLinePhone:'5550101002'});
+      assert.equal(selected.status,201);
+      const registered=await make({clientSelection:'new'});
+      assert.equal(registered.status,201);
+      const before=(await req('/orders/'+selected.body.id)).body;
+      assert.equal(before.order.clientId,second.body.id);
+      assert.equal(before.order.clientName,marker+'-second');
+      assert.equal(before.order.noticeName,'Familiar');
+      assert.equal(before.order.noticePhone,'5550101001');
+      assert.equal(before.order.deviceLinePhone,'5550101002');
+      assert.ok(![first.body.id,second.body.id].includes((await req('/orders/'+registered.body.id)).body.order.clientId));
+      const change=await request('/api/ordenes/'+selected.body.id,{_baseVersion:before.version,noticePhone:'5550101003'},a.token,'PUT');
+      assert.equal(change.status,200);
+      assert.equal(change.body.noticePhone,'5550101003');
+      assert.equal(change.body.clientId,second.body.id);
+      assert.equal((await req('/orders/'+registered.body.id)).body.order.noticePhone,null);
+      assert.equal((await make({clientId:second.body.id},b.token)).status,400);
+      report('PASS shared and optional phones, selected IDs, authorized contacts, line isolation and tenant boundaries');
+    }
     const path='/api/ordenes/'+orderId;
     const identity=initial.order.clientId;
     const legacy=await request(path,{clientName:marker+' rename',costo_estimado:1400,mano_obra:800,costo_refaccion:0,

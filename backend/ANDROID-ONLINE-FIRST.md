@@ -47,3 +47,18 @@ Los formularios completos anteriores mantienen los importes cuando la orden
 ya contiene partidas. Los cambios de precio en estas órdenes se hacen
 mediante la operación específica de partidas o el editor con versión.
 El cambio reutiliza el esquema existente.
+
+## Identidad y contactos de clientes
+
+La clave de asociación es `clientId` dentro del negocio. Los teléfonos y nombres son criterios de búsqueda. Las solicitudes antiguas que omiten el ID crean un cliente. Enviar un ID selecciona un registro activo del mismo negocio y la creación no modifica sus datos. La edición general conserva la asociación histórica.
+
+Aplicar primero `backend/db/migrations/20261206_order_contacts.sql` con el rol de migración. Agrega campos opcionales a las órdenes, sin rellenar datos históricos. La capacidad `customerIdentity` se habilita cuando el esquema admite los campos.
+
+- `clientSelection` distingue `existing` de `new`. Sigue siendo opcional para clientes antiguos.
+- `noticeName` y `noticePhone` representan a la persona y el teléfono autorizados para avisos de esa orden.
+- `deviceLinePhone` describe la línea instalada en el equipo.
+- Las ediciones parciales conservan los campos de contacto omitidos. Enviar una cadena vacía o null borra el campo indicado.
+- Los teléfonos históricos no confieren autorización de WhatsApp.
+- El envío manual de borradores conserva el UUID y el cuerpo reservado. Consultar el recibo para resolver una respuesta perdida.
+
+Prueba en Neon Staging con datos sintéticos mediante `validate-android-online-first-staging.cjs --order-contacts`. La opción valida el endpoint directo autorizado antes de aplicar la migración aditiva.

@@ -10,7 +10,7 @@ const valid = extra => ({ clientName: 'Juan Pérez', clientPhone: '9831909656',
   costo_estimado: '1200', anticipo: '500', ...extra });
 
 test('new customers without any phone save null contacts without matching other empty contacts', async () => {
-  const h = harness({ duplicate: true });
+  const h = harness();
   await h.createQuickOrder(valid({ clientPhone: '', clientPhoneAlt1: '', anticipo: 0 }), 7);
   const insert = h.calls.find(call => call.sql.includes('INSERT INTO clientes'));
   assert.equal(insert.params[1], null);
@@ -26,7 +26,7 @@ test('existing customer with no phone remains selectable', async () => {
   assert.ok(h.calls.some(call => call.sql === 'COMMIT'));
 });
 
-function harness({ failAt, existing, duplicate = false, closedCash = false } = {}) {
+function harness({ failAt, existing, closedCash = false } = {}) {
   const calls = [];
   const movements = [];
   const customer = existing || { id: 3, nombre: 'Juan Pérez', telefono_principal: '9831909656' };
@@ -34,8 +34,7 @@ function harness({ failAt, existing, duplicate = false, closedCash = false } = {
     async query(sql, params) {
       calls.push({ sql, params });
       if (failAt && sql.includes(failAt)) throw new Error('database failure');
-      if (sql.includes('SELECT * FROM clientes WHERE id')) return { rows: existing ? [existing] : [] };
-      if (sql.includes('regexp_replace')) return { rows: duplicate ? [customer] : [] };
+      if (sql.includes('SELECT id FROM clientes WHERE negocio_id')) return { rows: existing ? [existing] : [] };
       if (sql.includes('INSERT INTO clientes')) return { rows: [customer] };
       if (sql.includes('allocate_order_folio')) return { rows: [{ folio: `AFB-${new Date().getFullYear()}-10043` }] };
       if (sql.includes('INSERT INTO ordenes_servicio')) return { rows: [{ id: 17 }] };
@@ -46,12 +45,15 @@ function harness({ failAt, existing, duplicate = false, closedCash = false } = {
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../services/quickOrderService.js'), 'utf8'), {
     module, require(name) {
+      if (name === './customerIdentity' || name === './repairLines') return require('../services/' + name.slice(2));
       if (name === './ordenService') {
         const evidenceModule = { exports: {} };
         vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../services/ordenService.js'), 'utf8'), {
           module: evidenceModule, require(dependency) {
             if (dependency === '../config/db') return { pool: { query: () => assert.fail('Evidence escaped the transaction') } };
             if (dependency === './cajaService' || dependency === './garantiaService') return {};
+            if (dependency === './customerIdentity' || dependency === './repairLines') return require('../services/' + dependency.slice(2));
+            if (dependency === '../config/tenantContext') return {};
             throw new Error(dependency);
           }
         });
@@ -137,9 +139,7 @@ test('existing client keeps split surnames and advanced data', async () => {
   const h = harness({ existing: { id: 3, nombre: 'Juan', apellido_paterno: 'Pérez', telefono_principal: '9831909656', correo: 'kept@example.test' } });
   await h.createQuickOrder(valid({ clientId: 3 }), 7);
   assert.ok(!h.calls.some(c => c.sql.includes('INSERT INTO clientes')));
-  const update = h.calls.find(c => c.sql.includes('UPDATE clientes'));
-  assert.ok(!update.sql.includes('nombre ='));
-  assert.ok(!update.sql.includes('correo ='));
+  assert.ok(!h.calls.some(c => c.sql.includes('UPDATE clientes')));
 });
 
 for (const failAt of ['INSERT INTO clientes', 'INSERT INTO ordenes_servicio', 'INSERT INTO historial', 'payment', 'INSERT INTO auditoria']) {
@@ -152,14 +152,19 @@ for (const failAt of ['INSERT INTO clientes', 'INSERT INTO ordenes_servicio', 'I
   });
 }
 
-for (const options of [{ duplicate: true }, { closedCash: true }]) {
-  test(`prevents orphan customers and orders: ${JSON.stringify(options)}`, async () => {
-    const h = harness(options);
-    await assert.rejects(h.createQuickOrder(valid(), 7));
-    assert.ok(!h.calls.some(c => c.sql.includes('INSERT INTO')));
-    assert.ok(h.calls.some(c => c.sql === 'ROLLBACK'));
-  });
-}
+test('closed cash rolls back without creating a customer or order', async () => {
+  const h = harness({ closedCash: true });
+  await assert.rejects(h.createQuickOrder(valid(), 7));
+  assert.ok(!h.calls.some(c => c.sql.includes('INSERT INTO')));
+  assert.ok(h.calls.some(c => c.sql === 'ROLLBACK'));
+});
+
+test('a shared phone is never used to look up the customer for a new order', async () => {
+  const h = harness();
+  await h.createQuickOrder(valid({ clientSelection: 'new' }), 7);
+  assert.ok(h.calls.some(call => call.sql.includes('INSERT INTO clientes')));
+  assert.ok(!h.calls.some(call => /SELECT.*FROM clientes|UPDATE clientes/.test(call.sql)));
+});
 
 test('deleted selected customer is rejected rather than recreated', async () => {
   const h = harness();

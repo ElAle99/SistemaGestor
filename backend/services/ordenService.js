@@ -1,3 +1,4 @@
+const customerIdentity = require('./customerIdentity');
 const repairLines = require('./repairLines');
 const {withAtomicClient, hasAtomicClient} = require('../config/tenantContext');
 // services/ordenService.js - Capa de Servicio (PostgreSQL vía config/db.js)
@@ -46,81 +47,6 @@ function normalizeComparableText(value) {
     .replace(/\s+/g, ' ');
 }
 
-function normalizeComparablePhone(value) {
-  return String(value ?? '').replace(/\D/g, '');
-}
-
-function buildComparableClientFullName(data = {}) {
-  return normalizeComparableText([
-    data.clientName || data.nombre,
-    data.clientLastNamePaternal || data.apellido_paterno,
-    data.clientLastNameMaternal || data.apellido_materno
-  ].filter(Boolean).join(' '));
-}
-
-function buildComparableClientFullNameFromRow(row = {}) {
-  return normalizeComparableText([
-    row.nombre,
-    row.apellido_paterno,
-    row.apellido_materno
-  ].filter(Boolean).join(' '));
-}
-
-async function findDuplicateCliente(data = {}) {
-  const phones = [
-    data.clientPhone,
-    data.telefono,
-    data.telefono_principal,
-    data.clientPhoneAlt1,
-    data.clientPhoneAlt2,
-    data.clientPhoneAlt3,
-    data.telefono_alt1,
-    data.telefono_alt2,
-    data.telefono_alt3,
-    data.telefono_alternativo_1,
-    data.telefono_alternativo_2,
-    data.telefono_alternativo_3
-  ].map(normalizeComparablePhone).filter(Boolean);
-
-  for (const phone of phones) {
-    const phoneResult = await pool.query(
-      `SELECT *
-       FROM clientes
-       WHERE activo = true
-         AND (
-           regexp_replace(COALESCE(telefono_principal, ''), '\\D', '', 'g') = $1
-           OR regexp_replace(COALESCE(telefono_alternativo_1, ''), '\\D', '', 'g') = $1
-           OR regexp_replace(COALESCE(telefono_alternativo_2, ''), '\\D', '', 'g') = $1
-           OR regexp_replace(COALESCE(telefono_alternativo_3, ''), '\\D', '', 'g') = $1
-         )
-       LIMIT 1`,
-      [phone]
-    );
-    if (phoneResult.rows.length > 0) {
-      return { type: 'strong', reason: 'phone', cliente: phoneResult.rows[0] };
-    }
-  }
-
-  const fullName = buildComparableClientFullName(data);
-  if (!fullName) return null;
-
-  const nameResult = await pool.query(
-    'SELECT id, nombre, apellido_paterno, apellido_materno, telefono_principal FROM clientes WHERE negocio_id = app_tenant_id() AND activo = true'
-  );
-  const cliente = nameResult.rows.find(row => buildComparableClientFullNameFromRow(row) === fullName);
-  return cliente ? { type: 'possible', reason: 'name', cliente } : null;
-}
-
-function createClientDuplicateError(match) {
-  const error = new Error(match?.reason === 'phone'
-    ? 'Ya existe un cliente registrado con este telefono.'
-    : 'Ya existe un cliente con este nombre.');
-  error.statusCode = 409;
-  error.code = match?.reason === 'phone' ? 'CLIENT_DUPLICATE_PHONE' : 'CLIENT_DUPLICATE_NAME';
-  error.duplicate = match;
-  return error;
-}
-
 function normalizeFolioLookup(value) {
   return String(value ?? '')
     .trim()
@@ -133,19 +59,6 @@ function normalizeMoneyValue(value) {
   if (value === '' || value === null || value === undefined) return 0;
   const number = Number(value);
   return Number.isFinite(number) ? number : 0;
-}
-
-function buildClientFullName(data = {}) {
-  const direct = normalizeTextValue(data.clientFullName || data.nombre_completo);
-  if (direct) return direct;
-
-  const parts = [
-    data.clientName || data.nombre,
-    data.clientLastNamePaternal || data.apellido_paterno,
-    data.clientLastNameMaternal || data.apellido_materno
-  ].map(normalizeTextValue).filter(Boolean);
-
-  return parts.join(' ') || 'Cliente sin nombre';
 }
 
 function buildStoredClientDisplayName(row = {}) {
@@ -567,6 +480,9 @@ function formatOrderResponse(row, historial = [], evidencias = [], refacciones =
     negocio_id: row.negocio_id,
     folio: row.folio,
     clientId: row.cliente_id,
+    noticeName: row.notice_name || null,
+    noticePhone: row.notice_phone || null,
+    deviceLinePhone: row.device_line_phone || null,
 
     // Cliente
     clientName: buildStoredClientDisplayName(row),
@@ -757,16 +673,13 @@ async function getAllClientes() {
 }
 
 async function createCliente(data) {
-  const duplicate = await findDuplicateCliente(data);
-  if (duplicate?.type === 'strong') {
-    throw createClientDuplicateError(duplicate);
-  }
-
+  const name = normalizeTextValue(data.nombre || data.clientName);
+  if (!name) throw repairLines.invalid('Escribe el nombre del cliente.');
   const result = await pool.query(
     `INSERT INTO clientes (nombre, apellido_paterno, apellido_materno, telefono_principal, telefono_alternativo_1, telefono_alternativo_2, telefono_alternativo_3, correo, direccion, contacto_preferido, notas)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
     [
-      data.nombre || data.clientName,
+      name,
       data.apellido_paterno || data.clientLastNamePaternal || null,
       data.apellido_materno || data.clientLastNameMaternal || null,
       normalizeTextValue(data.telefono || data.clientPhone),
@@ -779,7 +692,7 @@ async function createCliente(data) {
       data.observaciones || data.clientRemarks || null
     ]
   );
-  return { id: result.rows[0].id, ...data };
+  return { ...data, id: result.rows[0].id };
 }
 
 const customerFields = {
@@ -827,18 +740,6 @@ async function updateCustomerFields(id, data) {
     [...entries.map(([,value])=>value),id]
   );
   return result.rowCount ? {id,...data} : null;
-}
-
-async function getClienteByTelefono(telefono) {
-  const normalizedPhone = normalizeComparablePhone(telefono);
-  const res = await pool.query(
-    `SELECT *
-     FROM clientes
-     WHERE activo = true
-       AND regexp_replace(COALESCE(telefono_principal, ''), '\\D', '', 'g') = $1`,
-    [normalizedPhone]
-  );
-  return res.rows[0];
 }
 
 // --------------------------------------------------------
@@ -1142,52 +1043,16 @@ async function replaceRepairLines(id, data, actor) {
 
 async function createOrden(data) {
   const lines = repairLines.parse(data);
-  return lines === null ? createOrderRecord(data) : orderTransaction(() => createOrderRecord(data, lines));
+  return orderTransaction(() => createOrderRecord(data, lines));
 }
 
 async function createOrderRecord(data, lines = null) {
-  const nombreCliente = buildClientFullName(data);
-  const nombresCliente = normalizeTextValue(data.clientName || data.nombre) || nombreCliente;
-  const apellidoPaterno = normalizeTextValue(data.clientLastNamePaternal || data.apellido_paterno);
-  const apellidoMaterno = normalizeTextValue(data.clientLastNameMaternal || data.apellido_materno);
-  const telefonoCliente = normalizeTextValue(data.clientPhone || data.telefono);
-  const contactoPreferido = normalizeTextValue(data.clientPreferredContact || data.contacto_preferido);
-  const nombreParaCliente = nombresCliente || nombreCliente;
-  let clienteId = data.clientId ? parseInt(data.clientId, 10) : null;
-
-  if (!clienteId) {
-    const duplicate = await findDuplicateCliente({
-      clientName: nombresCliente,
-      clientLastNamePaternal: apellidoPaterno,
-      clientLastNameMaternal: apellidoMaterno,
-      clientPhone: telefonoCliente
-    });
-    if (duplicate?.type === 'strong') {
-      clienteId = duplicate.cliente.id;
-    }
-
-    if (!clienteId) {
-      const createdClient = await pool.query(
-        `INSERT INTO clientes (nombre, apellido_paterno, apellido_materno, telefono_principal, correo, direccion, contacto_preferido, notas)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-        [nombreParaCliente, apellidoPaterno, apellidoMaterno, telefonoCliente, data.clientEmail || data.email || null, data.clientAddress || data.direccion || null, contactoPreferido, data.clientRemarks || data.observaciones || null]
-      );
-      clienteId = createdClient.rows[0].id;
-    }
+  let clienteId = customerIdentity.selectedId(data);
+  if (clienteId) {
+    await customerIdentity.requireClient(pool, clienteId);
   } else {
-    await pool.query(
-      `UPDATE clientes SET
-        nombre = COALESCE($1, nombre),
-        apellido_paterno = COALESCE($2, apellido_paterno),
-        apellido_materno = COALESCE($3, apellido_materno),
-        telefono_principal = COALESCE($4, telefono_principal),
-        correo = COALESCE($5, correo),
-        direccion = COALESCE($6, direccion),
-        contacto_preferido = COALESCE($7, contacto_preferido),
-        notas = COALESCE($8, notas)
-       WHERE negocio_id = app_tenant_id() AND id = $9`,
-      [nombreParaCliente, apellidoPaterno, apellidoMaterno, telefonoCliente, data.clientEmail || data.email || null, data.clientAddress || data.direccion || null, contactoPreferido, data.clientRemarks || data.observaciones || null, clienteId]
-    );
+    const cliente = await createCliente(data);
+    clienteId = cliente.id;
   }
 
   const activeYear = new Date().getFullYear();
@@ -1257,6 +1122,7 @@ async function createOrderRecord(data, lines = null) {
     values
   );
   const ordenId = result.rows[0].id;
+  await customerIdentity.saveContacts(pool, ordenId, data);
   if(lines?.length) await repairLines.insert(pool,ordenId,usuarioId,lines);
 
   await pool.query(
@@ -1353,56 +1219,18 @@ async function updateOrderRecord(id, data) {
   const evidenciasNuevas = normalizePhotoList(data.evidenciasNuevas || []);
   const fotografias = stringifyOrderPhotos(data.fotografias ?? data.fotos);
 
-  let clienteId = oldOrder.cliente_id;
-  const nombreCliente = normalizeTextValue(data.clientFullName || data.nombre_completo || buildClientFullName(data));
-  const nombresCliente = normalizeTextValue(data.clientName || data.nombre) || nombreCliente;
-  const apellidoPaterno = normalizeTextValue(data.clientLastNamePaternal || data.apellido_paterno);
-  const apellidoMaterno = normalizeTextValue(data.clientLastNameMaternal || data.apellido_materno);
-  const telefonoCliente = normalizeTextValue(data.clientPhone || data.telefono);
-  const contactoPreferido = normalizeTextValue(data.clientPreferredContact || data.contacto_preferido);
-  const emailCliente = data.clientEmail || data.email || null;
-  const direccionCliente = data.clientAddress || data.direccion || null;
-  const observacionesCliente = data.clientRemarks || data.observaciones || null;
-
-  if (data.clientId) {
-    const parsedClientId = parseInt(data.clientId, 10);
-    if (!Number.isNaN(parsedClientId)) clienteId = parsedClientId;
+  const clienteId = oldOrder.cliente_id;
+  const requestedClientId = customerIdentity.selectedId(data);
+  if (requestedClientId && String(requestedClientId) !== String(clienteId)) {
+    throw repairLines.invalid('La edici?n de datos no puede cambiar el cliente vinculado.');
   }
-
-  if (Object.values(customerFields).some(keys=>keys.some(has)) || nombreCliente || apellidoPaterno || apellidoMaterno || telefonoCliente || contactoPreferido || emailCliente || direccionCliente || observacionesCliente) {
-    if (clienteId) {
-      const customerPatch=hasAuthoritativePatch?data:Object.fromEntries(Object.entries(data).filter(([,value])=>value!==null && value!==''));
-      if(!await updateCliente(clienteId,customerPatch))throw repairLines.invalid('Cliente no disponible.');
-
-    } else if (telefonoCliente) {
-      const duplicate = await findDuplicateCliente({
-        clientName: nombresCliente,
-        clientLastNamePaternal: apellidoPaterno,
-        clientLastNameMaternal: apellidoMaterno,
-        clientPhone: telefonoCliente
-      });
-      if (duplicate?.type === 'strong') {
-        clienteId = duplicate.cliente.id;
-      } else {
-        const createdClient = await pool.query(
-          `INSERT INTO clientes (nombre, apellido_paterno, apellido_materno, telefono_principal, correo, direccion, contacto_preferido, notas) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-          [nombresCliente || 'Cliente sin nombre', apellidoPaterno, apellidoMaterno, telefonoCliente, emailCliente, direccionCliente, contactoPreferido, observacionesCliente]
-        );
-        clienteId = createdClient.rows[0].id;
-      }
-    } else {
-      const createdClient = await pool.query(
-        `INSERT INTO clientes (nombre, apellido_paterno, apellido_materno, telefono_principal, correo, direccion, contacto_preferido, notas) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-        [nombresCliente || 'Cliente sin nombre', apellidoPaterno, apellidoMaterno, null, emailCliente, direccionCliente, contactoPreferido, observacionesCliente]
-      );
-      clienteId = createdClient.rows[0].id;
-    }
+  if (clienteId && Object.values(customerFields).some(keys => keys.some(has))) {
+    const customerPatch = hasAuthoritativePatch ? data : Object.fromEntries(
+      Object.entries(data).filter(([, value]) => value !== null && value !== '')
+    );
+    if (!await updateCliente(clienteId, customerPatch)) throw repairLines.invalid('Cliente no disponible.');
   }
-
-  if (clienteId && String(clienteId)!==String(oldOrder.cliente_id)) {
-    if(!(await pool.query('SELECT id FROM clientes WHERE negocio_id=app_tenant_id() AND id=$1',[clienteId])).rowCount)throw repairLines.invalid('Cliente no disponible.');
-    await pool.query('UPDATE ordenes_servicio SET cliente_id = $1 WHERE negocio_id = app_tenant_id() AND id = $2', [clienteId, id]);
-  }
+  await customerIdentity.saveContacts(pool, id, data);
 
   const pendientePresupuesto = Boolean(data.pendiente_presupuesto)
     || data.tipo_orden === 'Inspección / diagnóstico para presupuesto posterior'
@@ -2522,7 +2350,6 @@ module.exports = {
   getAllClientes,
   createCliente,
   updateCliente,
-  getClienteByTelefono,
   deleteCliente,
 
   getAllOrdenes,
