@@ -20,9 +20,11 @@ export function serviceTicket(data) {
     ...field('Fecha', data.date), ...field('Estado', data.status), separator,
     ...field('Cliente', data.customerName), ...field('Equipo', data.deviceType),
     ...field('Marca', data.brand), ...field('Modelo', data.model),
-    ...field('Falla', data.fault), ...field('Servicio', data.service), separator,
+    ...field('Falla', data.fault), ...field('Servicio', data.service),
+    ...(data.additionalRepairs || []).flatMap(repair => field(repair.description, money(repair.price))), separator,
     ...field('Costo estimado', data.estimate == null ? null : money(data.estimate)),
     ...field('Anticipo', money(data.advance)), ...field('Saldo pendiente', data.pending == null ? 'Por definir' : money(data.pending)),
+    ...field('Estado del pago', data.paymentStatus),
     ...field('Entrega estimada', data.estimatedDelivery)];
   const url = publicTrackingUrl(data.publicTrackingUrl);
   if (url) lines.push({ kind: 'qr', value: url }, line('Consulta el estado de tu orden', { align: 'center' }));
