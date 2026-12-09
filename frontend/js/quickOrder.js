@@ -20,6 +20,7 @@ function openQuickOrder() {
     if (quickSaving) return;
     stopQuickClientSearch();
     quickOrderForm.reset();
+    document.getElementById('quick-web-repair-lines')?.replaceChildren();
     globalThis.quickOrderExtras?.reset();
     globalThis.quickCatalog?.reset();
     quickSelectedClient = null;
@@ -82,8 +83,29 @@ function searchQuickClients(event) {
     }, 200);
 }
 
+function quickWebRepairLines() {
+    const entries = document.getElementById('quick-web-repair-lines')?.querySelectorAll?.('[data-quick-repair]') || [];
+    return Array.from(entries, entry => ({
+        descripcion: entry.querySelector('input[type="text"]').value.trim(),
+        precio: entry.querySelector('input[type="number"]').value
+    }));
+}
+
+function quickTotalCost() {
+    const base = document.getElementById('quick-cost').value;
+    const androidRepairs = globalThis.AllfixRepairs;
+    if (androidRepairs?.quick?.hasRows()) {
+        try { return androidRepairs.totals({ costo_estimado: base, androidRepairDraft: androidRepairs.quick.read(false) }).total; }
+        catch { return base; }
+    }
+    const lines = quickWebRepairLines();
+    return lines.length
+        ? (Math.round(Number(base) * 100) + lines.reduce((sum, line) => sum + Math.round(Number(line.precio) * 100), 0)) / 100
+        : base;
+}
+
 function validateQuickAdvance() {
-    const cost = document.getElementById('quick-cost').value;
+    const cost = quickTotalCost();
     const advance = document.getElementById('quick-advance');
     let message = '';
     if (Number(advance.value) > 0 && cost === '') message = 'Define el costo antes de recibir un anticipo.';
@@ -93,7 +115,7 @@ function validateQuickAdvance() {
 }
 
 function updateQuickBalance(error = '') {
-    const rawCost = document.getElementById('quick-cost').value;
+    const rawCost = quickTotalCost();
     const cost = Number(rawCost);
     const advance = Number(document.getElementById('quick-advance').value || 0);
     const defined = rawCost !== '' && Number.isFinite(cost) && cost >= 0;
@@ -134,6 +156,9 @@ quickOrderForm.addEventListener('submit', async event => {
     if (!quickOrderForm.reportValidity()) return;
     if (globalThis.quickCatalog && !globalThis.quickCatalog.validate()) return;
     const value = id => document.getElementById(id).value.trim();
+    const repairs = quickWebRepairLines();
+    const method = value('quick-payment-method');
+    const contacts = { noticeName: value('quick-notice-name'), noticePhone: value('quick-notice-phone'), deviceLinePhone: value('quick-device-line') };
     const data = {
         clientId: quickSelectedClient?.id || null,
         clientName: value('quick-client-name'), clientPhone: value('quick-client-phone'),
@@ -141,6 +166,9 @@ quickOrderForm.addEventListener('submit', async event => {
         brand: value('quick-brand'), model: value('quick-model'), color: value('quick-color'),
         falla_reportada: value('quick-fault'), servicio_solicitado: value('quick-repair'),
         costo_estimado: value('quick-cost') || null, anticipo: value('quick-advance') || 0,
+        ...(repairs.length ? { partidas_reparacion: repairs } : {}),
+        ...(method && method !== 'Efectivo' ? { metodo_pago_anticipo: method } : {}),
+        ...Object.fromEntries(Object.entries(contacts).filter(([, content]) => content)),
         ...globalThis.quickCatalog?.payload(),
         ...globalThis.quickOrderExtras?.payload()
     };
@@ -155,10 +183,15 @@ quickOrderForm.addEventListener('submit', async event => {
     submit.setAttribute('aria-busy', 'true');
     submit.textContent = 'Guardando…';
     try {
-        const response = await fetch(`${BASE_API_URL}/ordenes/rapida`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+        const url = `${BASE_API_URL}/ordenes/rapida`;
+        const operation = await formOperation(quickOrderForm, url, data);
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+            body: operation.body
         });
         const result = await response.json();
+        settleFormOperation(quickOrderForm, response);
         if (!response.ok) throw new Error(result.error || 'No se pudo crear la orden.');
         quickCreatedOrder = result;
         quickOrderForm.classList.add('hidden');
@@ -175,7 +208,7 @@ quickOrderForm.addEventListener('submit', async event => {
         globalThis.quickCatalog?.setBusy(false);
         submit.disabled = false;
         submit.removeAttribute('aria-busy');
-        submit.textContent = 'Crear orden';
+        submit.textContent = 'Registrar orden';
     }
     if (quickCreatedOrder) {
         quickOrderModal.classList.add('hidden');
@@ -193,6 +226,22 @@ quickOrderForm.addEventListener('submit', async event => {
 
 ['quick-client-name', 'quick-client-phone'].forEach(id => document.getElementById(id).addEventListener('input', searchQuickClients));
 ['quick-cost', 'quick-advance'].forEach(id => document.getElementById(id).addEventListener('input', validateQuickAdvance));
+document.getElementById('quick-web-add-repair')?.addEventListener('click', () => {
+    const list = document.getElementById('quick-web-repair-lines');
+    if (list.children.length >= 100) return;
+    const row = document.createElement('div');
+    row.dataset.quickRepair = '';
+    row.innerHTML = `<label>Descripción <input class="form-control" type="text" maxlength="1200" required></label>
+        <label>Precio <input class="form-control" type="number" min="0.01" step="0.01" max="99999999.99" required></label>
+        <button type="button" class="btn btn-sm btn-secondary">Quitar del formulario</button>`;
+    row.addEventListener('input', validateQuickAdvance);
+    row.querySelector('button').onclick = () => { row.remove(); validateQuickAdvance(); };
+    list.appendChild(row);
+    row.querySelector('input').focus();
+});
+document.addEventListener?.('DOMContentLoaded', () => {
+    if (globalThis.AllfixRepairs) document.getElementById('quick-web-repairs').hidden = true;
+});
 document.getElementById('quick-order-close').addEventListener('click', () => {
     if (quickSaving) return;
     stopQuickClientSearch();

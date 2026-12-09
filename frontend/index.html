@@ -362,6 +362,7 @@
                 <!-- VIEW: DASHBOARD                            -->
                 <!-- ========================================== -->
                 <section class="view-section" id="view-dashboard">
+                    <h2 id="dashboard-greeting" hidden></h2>
                     <!-- Status Cards Grid -->
                     <div class="dashboard-grid-summary">
                         <div class="status-card received">
@@ -1145,6 +1146,11 @@
                                 </div>
                             </div>
                         </div>
+                        <p id="caja-data-status" role="status" hidden></p>
+                        <details id="caja-electronic-payments" hidden>
+                            <summary>Pagos electrónicos sin turno de efectivo</summary>
+                            <ul id="caja-electronic-payment-list"></ul>
+                        </details>
 
                         <div class="card table-card caja-table-card">
                             <div class="card-header caja-table-header">
@@ -1204,6 +1210,11 @@
                                         <tr><td colspan="10" class="text-muted text-center">Sin cortes registrados.</td></tr>
                                     </tbody>
                                 </table>
+                                <nav id="caja-history-pagination" aria-label="Páginas del historial" hidden>
+                                    <button type="button" class="btn btn-sm btn-secondary" id="caja-history-prev">Anterior</button>
+                                    <span id="caja-history-page" aria-live="polite"></span>
+                                    <button type="button" class="btn btn-sm btn-secondary" id="caja-history-next">Siguiente</button>
+                                </nav>
                             </div>
                         </div>
 
@@ -1541,6 +1552,10 @@
                                     <div class="form-group">
                                         <label for="cfg-business-address">Dirección Física</label>
                                         <input type="text" id="cfg-business-address" class="form-control" value="Avenida Costera N° 45, Bacalar, Q. Roo" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="cfg-business-timezone">Zona horaria del negocio</label>
+                                        <input type="text" id="cfg-business-timezone" class="form-control" placeholder="America/Cancun" autocomplete="off">
                                     </div>
                                     <div class="form-row-2">
                                         <div class="form-group">
@@ -2115,6 +2130,18 @@
                                 <label for="quick-client-alt">Contacto alternativo</label>
                                 <input id="quick-client-alt" class="form-control" type="tel" maxlength="20" autocomplete="off">
                             </div>
+                            <div class="form-group">
+                                <label for="quick-notice-name">Persona autorizada para avisos</label>
+                                <input id="quick-notice-name" class="form-control" maxlength="200">
+                            </div>
+                            <div class="form-group">
+                                <label for="quick-notice-phone">Teléfono autorizado para WhatsApp</label>
+                                <input id="quick-notice-phone" class="form-control" type="tel" maxlength="20">
+                            </div>
+                            <div class="form-group">
+                                <label for="quick-device-line">Número de la línea del equipo</label>
+                                <input id="quick-device-line" class="form-control" type="tel" maxlength="20">
+                            </div>
                         </div>
                         <div id="quick-client-matches" class="quick-client-matches hidden" aria-label="Clientes existentes"></div>
                         <div id="quick-client-status" class="quick-order-note" role="status"></div>
@@ -2213,7 +2240,17 @@
                                 <input id="quick-advance" class="form-control" type="number" inputmode="decimal" min="0" max="99999999.99" step="0.01" placeholder="$ 0.00">
                             </div>
                         </div>
-                        <p class="quick-order-note quick-payment-note">El anticipo se registra en efectivo. Requiere caja abierta.</p>
+                        <div id="quick-web-repairs">
+                            <div id="quick-web-repair-lines"></div>
+                            <button type="button" class="btn btn-sm btn-secondary" id="quick-web-add-repair">Añadir reparación adicional</button>
+                        </div>
+                        <div class="form-group">
+                            <label for="quick-payment-method">Método de pago</label>
+                            <select id="quick-payment-method" class="form-select">
+                                <option>Efectivo</option><option>Transferencia</option><option>Tarjeta</option>
+                            </select>
+                        </div>
+                        <p class="quick-order-note quick-payment-note">Los pagos en efectivo requieren caja abierta.</p>
                     </fieldset>
                     <div class="quick-balance-card" aria-live="polite" aria-atomic="true">
                         <div class="quick-balance-line"><span>Costo de reparación</span><strong id="quick-summary-cost">Por definir</strong></div>
@@ -2227,7 +2264,7 @@
                         <div class="quick-footer-balance"><span>Saldo pendiente</span><strong id="quick-footer-balance">Por definir</strong></div>
                         <div class="quick-footer-actions">
                             <p id="quick-order-error" class="quick-order-error hidden" role="alert"></p>
-                            <button type="submit" id="quick-order-submit" class="btn btn-primary">Crear orden</button>
+                            <button type="submit" id="quick-order-submit" class="btn btn-primary">Registrar orden</button>
                         </div>
                     </div>
                 </form>
@@ -2346,6 +2383,20 @@
                             <input type="email" id="form-client-email" class="form-control">
                         </div>
                         <div class="form-group">
+                            <label for="form-notice-name">Persona autorizada para avisos</label>
+                            <input id="form-notice-name" class="form-control" maxlength="200">
+                        </div>
+                        <div class="form-row-2">
+                            <div class="form-group">
+                                <label for="form-notice-phone">Teléfono autorizado para WhatsApp</label>
+                                <input id="form-notice-phone" class="form-control" type="tel" maxlength="20">
+                            </div>
+                            <div class="form-group">
+                                <label for="form-device-line-phone">Número de la línea del equipo</label>
+                                <input id="form-device-line-phone" class="form-control" type="tel" maxlength="20">
+                            </div>
+                        </div>
+                        <div class="form-group">
                             <label for="form-client-address">Dirección de Contacto</label>
                             <input type="text" id="form-client-address" class="form-control">
                         </div>
@@ -2377,7 +2428,6 @@
                             </div>
                             <div class="new-order-client-alert-actions">
                                 <button type="button" class="btn btn-sm btn-primary" id="btn-use-duplicate-client">Usar cliente existente</button>
-                                <button type="button" class="btn btn-sm btn-secondary" id="btn-continue-new-client">Continuar como cliente nuevo</button>
                             </div>
                         </div>
                         <div id="client-existing-selected-notice" class="new-order-client-notice hidden" role="status">
@@ -3451,6 +3501,7 @@
                     <button class="btn btn-sm btn-secondary" id="btn-show-etiqueta-pequena">Etiqueta Térmica</button>
                     <button class="btn btn-sm btn-secondary hidden" id="btn-show-ticket-corte">Corte de Caja</button>
                 </div>
+                <div id="receipt-order-repairs" hidden></div>
 
                 <!-- Ticket de Venta -->
                 <div class="ticket-preview-box ticket-sale-receipt hidden" id="ticket-venta-container">
@@ -3619,6 +3670,7 @@
                         <p class="ticket-cost-total"><strong>Total estimado:</strong> <span id="ticket-val-cost-est">$1,200.00</span></p>
                         <p><strong>Anticipo recibido:</strong> <span id="ticket-val-advance">$300.00</span></p>
                         <p class="ticket-outstanding"><strong>Saldo pendiente:</strong> <span id="ticket-val-pending">$900.00</span></p>
+                        <p><strong>Estado del pago</strong> <span id="ticket-val-payment-state"></span></p>
                     </div>
 
                     <div class="ticket-section-data ticket-icon-section ticket-commitment-date">
@@ -3812,12 +3864,12 @@
     <!-- Main System JavaScript Logic -->
     <script src="js/printerConfig.js?v=20261011-escpos"></script>
     <script src="js/formFeedback.js?v=20260927"></script>
-    <script src="js/app.js?v=20261011-escpos"></script>
+    <script src="js/app.js?v=20261209-operations"></script>
     <script src="dist/share-ticket.js?v=20261011-visual"></script>
     <script src="js/receiptShare.js?v=20261011-visual"></script>
     <script src="js/orderActionsUI.js?v=20261013"></script>
     <script src="js/quickOrderExtras.js?v=20260926-access"></script>
-    <script src="js/quickOrder.js?v=20260929-save"></script>
+    <script src="js/quickOrder.js?v=20261209-operations"></script>
     <script defer src="dist/order-catalog.js?v=20260927-autocomplete"></script>
     <script src="js/responsive.js?v=20260927-nav2"></script>
     <script src="js/ui.js?v=20260927-submit-fix"></script>

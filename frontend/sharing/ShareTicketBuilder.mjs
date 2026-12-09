@@ -22,8 +22,10 @@ export function buildShareTicket(type, raw, business = {}) {
     field('Marca / modelo', [data.brand, data.model].filter(Boolean).join(' '));
     if (data.fault) { text('FALLA REPORTADA', 'label'); text(data.fault); }
     if (data.service) { text('SERVICIO SOLICITADO', 'label'); text(data.service); }
+    for (const repair of data.additionalRepairs || []) total(repair.description, repair.price);
     field('Entrega estimada', data.estimatedDelivery);
     rule(); total('Costo estimado', data.estimate); total('Anticipo', data.advance); total('SALDO PENDIENTE', data.pending, true);
+    field('Estado del pago', data.paymentStatus);
   } else if (type === 'sale') {
     text('PRODUCTOS / SERVICIOS', 'label');
     for (const item of data.items) {

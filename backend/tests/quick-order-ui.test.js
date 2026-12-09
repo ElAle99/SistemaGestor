@@ -25,19 +25,23 @@ function ui({ failPrint = false, failSave = false, failPreview = false } = {}) {
   const timers = [];
   const context = vm.createContext({
     document: { getElementById: element, createElement: () => element(Symbol()) },
-    setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout() {}, AbortController,
-    BASE_API_URL: '/api', ESTABLISHMENT_CONFIG: { autoPrintTicket: true },
+    setTimeout(callback) { timers.push(callback); return timers.length; }, clearTimeout() {}, AbortController, TextEncoder,
+    BASE_API_URL: '/api', ESTABLISHMENT_CONFIG: { autoPrintTicket: true }, crypto: require('node:crypto').webcrypto,
     async fetch(url, options) {
       calls.push({ url, options });
       return { ok: !failSave, json: async () => failSave ? { error: 'Caja cerrada' } : { id: 17, folio: 'AFB-2026-10043' } };
     },
-    APP_STATE: { selectedOrderForReceipt: { id: 17, folio: 'AFB-2026-10043' } },
+    APP_STATE: { currentUser: { id: 1, negocio_id: 1 }, selectedOrderForReceipt: { id: 17, folio: 'AFB-2026-10043' } },
     async viewOrderDetails(id, options) { calls.push({ preview: id, options }); return !failPreview; },
     openOrderActionsModal(order, options) { calls.push({ actions: order.id, created: options.created }); if (failPrint) throw new Error('selector unavailable'); },
     async printReceipt() { calls.push({ print: true }); if (failPrint) throw new Error('printer unavailable'); return true; },
     openOrderPrintSelector() { calls.push({ selector: true }); if (failPrint) throw new Error('selector unavailable'); },
     async loadAllData() { calls.push({ refresh: true }); }
   });
+  const appSource = fs.readFileSync(path.join(__dirname, '../../frontend/js/app.js'), 'utf8');
+  const start = appSource.indexOf('const pendingFormOperations');
+  const end = appSource.indexOf('async function saveCajaManualMovement', start);
+  vm.runInContext(appSource.slice(start, end), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../frontend/js/quickOrder.js'), 'utf8'), context);
   const form = element('quick-order-form');
   const submit = () => form.events.submit({ preventDefault() {} });
@@ -90,15 +94,33 @@ test('failed save keeps captured fields and enables correction', async () => {
 
 test('post-create actions wait for backend confirmation and never send a print job', async () => {
   const h = ui();
-  let confirm;
-  h.context.fetch = () => new Promise(resolve => { confirm = resolve; });
+  let started;
+  const request = new Promise(resolve => { started = resolve; });
+  h.context.fetch = () => new Promise(resolve => started(resolve));
   const saving = h.submit();
   assert.ok(!h.calls.some(c => c.actions || c.preview || c.print));
   assert.equal(h.element('quick-order-submit').disabled, true);
+  const confirm = await request;
   confirm({ ok: true, json: async () => ({ id: 17, folio: 'AFB-2026-10043' }) });
   await saving;
   assert.ok(h.calls.some(c => c.actions === 17 && c.created));
   assert.ok(!h.calls.some(c => c.print));
+});
+
+test('retry after a lost response reuses the original order key and keeps the form', async () => {
+  const h = ui();
+  const requests = [];
+  h.context.fetch = async (_url, options) => {
+    requests.push(options);
+    if (requests.length === 1) throw new TypeError('Failed to fetch');
+    return { ok: true, json: async () => ({id: 17, folio: 'AFB-2026-10043'}) };
+  };
+  await h.submit();
+  assert.equal(h.element('quick-order-form').classList.contains('hidden'), false);
+  await h.submit();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].headers['Idempotency-Key'], requests[1].headers['Idempotency-Key']);
+  assert.equal(requests[0].body, requests[1].body);
 });
 
 test('selector failure preserves success and never restores the creation form', async () => {

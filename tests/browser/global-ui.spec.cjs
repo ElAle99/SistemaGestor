@@ -453,6 +453,66 @@ test.beforeEach(async ({ page }) => {
     renderDashboard(); renderClientes(); renderOrdenes(); renderInventario(); renderUsuarios(); renderPOSCatalog(); renderCaja();
   });
 });
+
+test('Caja shows the last authorized snapshot and retries an unconfirmed entry once', async ({ page }) => {
+  let exposeSnapshot;
+  const snapshot = new Promise(resolve => { exposeSnapshot = resolve; });
+  let exposeHistory;
+  const history = new Promise(resolve => { exposeHistory = resolve; });
+  let confirmMovement;
+  const confirmation = new Promise(resolve => { confirmMovement = resolve; });
+  const sent = [];
+  let cashReads = 0;
+  const active = { id: 1, negocio_id: 1, estado: 'abierta', monto_inicial: 150,
+    total_esperado: 150, resumen: { fondo_inicial: 150, total_esperado: 150 }, movimientos: [] };
+  await page.route('**/api/caja/activa', async route => {
+    cashReads++;
+    await snapshot;
+    await route.fulfill({ json: { caja: active } });
+  });
+  await page.route('**/api/caja/historial?page=*', async route => {
+    await history;
+    await route.fulfill({ json: { rows: [], page: 1, hasMore: false } });
+  });
+  await page.route('**/api/caja/entrada', async route => {
+    sent.push(route.request().headers()['idempotency-key']);
+    if (sent.length === 1) return route.abort('failed');
+    await confirmation;
+    await route.fulfill({ json: {
+      ...active, movimientos: undefined, total_esperado: 175,
+      resumen: { fondo_inicial: 150, entradas_manuales: 25, total_esperado: 175 },
+      movementCount: 1, movimiento: { id: 44, monto: 25, tipo_movimiento: 'entrada_manual', metodo_pago: 'efectivo' }
+    } });
+  });
+  await page.evaluate(saved => {
+    APP_STATE.currentUser = { id: 1, negocio_id: 1, nombre: 'Pruebas' };
+    sessionStorage.setItem('allfix:caja:1:1', JSON.stringify({ caja: saved }));
+    initCaja();
+    switchView('caja');
+  }, active);
+  await expect(page.locator('#caja-data-status')).toContainText('Pendiente de actualización');
+  await expect(page.locator('#caja-active-card')).toBeVisible();
+  exposeSnapshot();
+  await expect(page.locator('#caja-data-status')).not.toBeVisible();
+  exposeHistory();
+  await page.locator('#btn-caja-entrada').click();
+  await page.locator('#caja-movement-amount').fill('25');
+  await page.locator('#caja-movement-description').fill('Entrada sintética');
+  const submit = page.locator('#caja-movement-form button[type="submit"]');
+  await submit.click();
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(submit).toHaveText('Registrando…');
+  await expect(submit).toBeDisabled();
+  expect(await page.evaluate(() => APP_STATE.cajaActiva.total_esperado)).toBe(150);
+  confirmMovement();
+  await expect(page.locator('#caja-movement-modal')).not.toBeVisible();
+  expect(await page.evaluate(() => APP_STATE.cajaActiva.total_esperado)).toBe(175);
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toMatch(/^[a-f0-9-]{36}$/);
+  expect(sent[1]).toBe(sent[0]);
+  expect(cashReads).toBe(1);
+});
 for (const width of [1920, 1366, 768, 390, 360]) {
   test(`all views fit ${width}px and preserve mobile record labels`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });

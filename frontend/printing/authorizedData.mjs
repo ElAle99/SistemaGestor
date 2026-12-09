@@ -1,6 +1,7 @@
 import { safeText } from './TicketBuilder.mjs';
 import { businessIdentity } from './BusinessIdentity.mjs';
 const amount = value => Number.isFinite(Number(value)) ? Number(value) : 0;
+const payment = raw => raw.estado_pago === 'Pagado' ? 'Pagado' : amount(raw.anticipo) > 0 ? 'Pago parcial' : 'Pendiente';
 const date = value => {
   if (!value) return '';
   // Do not fabricate an intake time when the API supplies only a date.
@@ -12,12 +13,15 @@ export function authorizeTicketData(type, raw = {}, business = {}) {
   const identity = businessIdentity(business, raw);
   const common = { business: identity, businessContact: safeText(identity.whatsapp || identity.phone), logoUrl: identity.logoUrl };
   if (type === 'service') {
-    const estimate = raw.pendiente_presupuesto || raw.costo_estimado == null ? null : amount(raw.costo_estimado);
+    const estimate = raw.pendiente_presupuesto || (raw.costo_real ?? raw.costo_estimado) == null ? null : amount(raw.costo_real ?? raw.costo_estimado);
     return { ...common, folio: safeText(raw.folio), date: date(raw.fecha_creacion || raw.dateIn),
       status: safeText(raw.status), customerName: safeText(raw.clientName), deviceType: safeText(raw.deviceType),
       brand: safeText(raw.brand), model: safeText(raw.model), fault: safeText(raw.falla_reportada),
-      service: safeText(raw.servicio_solicitado), estimate, advance: amount(raw.anticipo),
-      pending: raw.estado_pago === 'Pagado' ? 0 : estimate == null ? null : Math.max(0, estimate - amount(raw.anticipo)),
+      service: safeText(raw.servicio_solicitado), estimate, advance: amount(raw.anticipo), paymentStatus: payment(raw),
+      additionalRepairs: (raw.reparaciones_adicionales || []).filter(row => !row.cancelada_en)
+        .map(row => ({ description: safeText(row.descripcion), price: amount(row.precio) })),
+      pending: raw.estado_pago === 'Pagado' ? 0 : estimate == null ? null
+        : Math.max(0, (Math.round(estimate * 100) - Math.round(amount(raw.anticipo) * 100)) / 100),
       estimatedDelivery: date(raw.estimatedDate) };
   }
   if (type === 'equipmentLabel') {

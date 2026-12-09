@@ -376,8 +376,19 @@ function getAuthToken() {
 
 function clearSessionState() {
     window.printerManager?.clear();
+    const cashKey = cajaCacheKey();
+    if (cashKey) sessionStorage.removeItem(cashKey);
     sessionStorage.removeItem('allfix_user');
     APP_STATE.currentUser = null;
+    APP_STATE.cajaActiva = null;
+    APP_STATE.cajaHistorial = [];
+    APP_STATE.cajaHistoryPage = 1;
+    APP_STATE.cajaHistoryHasMore = false;
+    APP_STATE.cajaHistorySummary = null;
+    APP_STATE.cajaReportHistory = null;
+    APP_STATE.cajaReportElectronicPayments = null;
+    const electronic = document.getElementById('caja-electronic-payments');
+    if (electronic) electronic.hidden = true;
     APP_STATE.currentRole = 'Administrador';
     stopInventoryPolling();
 }
@@ -587,6 +598,17 @@ function showAppContainer() {
     startInventoryPolling();
 }
 
+function loginFailureMessage(status) {
+    if (status == null) return 'No se pudo conectar con la API. Revisa la conexión, HTTPS y CORS para el origen de la aplicación. No se pudieron verificar las credenciales.';
+    if (status === 401) return 'Usuario o contraseña incorrectos (HTTP 401).';
+    if (status === 403) return 'Acceso bloqueado (HTTP 403). Revisa CORS y los permisos del servidor.';
+    if (status === 404) return 'Ruta de inicio de sesión no encontrada (HTTP 404). Revisa la URL de la API.';
+    if (status === 429) return 'Demasiados intentos (HTTP 429). Espera antes de volver a intentarlo.';
+    if (status >= 500) return 'El servidor no pudo procesar el inicio de sesión (HTTP ' + status + '). Intenta más tarde.';
+    if (status >= 200 && status < 300) return 'Respuesta de inicio de sesión inválida (HTTP ' + status + '). Revisa la API configurada.';
+    return 'No se pudo iniciar sesión (HTTP ' + status + ').';
+}
+
 function initLogin() {
     const loginForm = document.getElementById('login-form');
     loginForm.addEventListener('submit', withFormFeedback(async (e) => {
@@ -596,6 +618,14 @@ function initLogin() {
         const errorMsg = document.getElementById('login-error-msg');
 
         errorMsg.classList.add('hidden');
+        delete errorMsg.dataset.httpStatus;
+        errorMsg.setAttribute('role', 'alert');
+        const showLoginFailure = status => {
+            errorMsg.querySelector('span').textContent = loginFailureMessage(status);
+            errorMsg.dataset.httpStatus = status == null ? 'network' : String(status);
+            errorMsg.classList.remove('hidden');
+        };
+        let httpStatus = null;
 
         try {
             const response = await fetch(`${BASE_API_URL}/auth/login`, {
@@ -604,21 +634,22 @@ function initLogin() {
                 body: JSON.stringify({ username, password })
             });
 
+            httpStatus = response.status;
             if (response.ok) {
                 const userObj = await response.json();
                 const normalizedUser = normalizeSessionUser(userObj);
-                if (normalizedUser) {
+                if (normalizedUser?.id != null && typeof userObj?.token === 'string' && userObj.token) {
                     persistSession(userObj);
                     checkSession();
                 } else {
-                    errorMsg.classList.remove('hidden');
+                    showLoginFailure(httpStatus);
                 }
             } else {
-                errorMsg.classList.remove('hidden');
+                showLoginFailure(httpStatus);
             }
-        } catch (err) {
-            console.error('Error during login fetch:', err);
-            errorMsg.classList.remove('hidden');
+        } catch {
+            // Do not log credentials, responses, tokens or request headers.
+            showLoginFailure(httpStatus);
         }
     }));
 
@@ -1491,8 +1522,11 @@ function switchView(viewName) {
     }
 
     if (viewName === 'caja') {
+        restoreCajaForDisplay();
         renderCaja();
+        if (!window.AllfixAndroidView) void refreshCajaView();
     }
+    if (viewName === 'reportes') void loadCajaReportHistory().then(renderReportes).catch(error => AllfixUI.notify(error.message));
     if (viewName === 'garantias') {
         renderGarantias();
     }
@@ -1595,32 +1629,159 @@ async function loadVentas() {
     }
 }
 
-async function loadCaja() {
-    const [activeResponse, historyResponse] = await Promise.all([
-        fetch(`${BASE_API_URL}/caja/activa`),
-        fetch(`${BASE_API_URL}/caja/historial`)
-    ]);
+let cajaReadFlight, cajaRevision = 0;
 
-    if (activeResponse.ok) {
-        const data = await activeResponse.json();
-        APP_STATE.cajaActiva = data.caja || null;
-    }
+function cajaCacheKey() {
+    const user = APP_STATE.currentUser;
+    if (window.AllfixAndroidView || user?.negocio_id == null || user?.id == null) return null;
+    return `allfix:caja:${user.negocio_id}:${user.id}`;
+}
 
-    if (historyResponse.ok) {
-        const historial = await historyResponse.json();
-        APP_STATE.cajaHistorial = await Promise.all(historial.map(async caja => {
-            try {
-                const detailResponse = await fetch(`${BASE_API_URL}/caja/${caja.id}`);
-                return detailResponse.ok ? await detailResponse.json() : caja;
-            } catch (error) {
-                console.warn(`No se pudo cargar el detalle de caja #${caja.id}:`, error);
-                return caja;
-            }
-        }));
+function rememberCaja(caja) {
+    const key = cajaCacheKey();
+    if (!key) return;
+    const safe = caja ? {
+        id: caja.id, estado: caja.estado, fecha_apertura: caja.fecha_apertura,
+        monto_inicial: caja.monto_inicial, total_esperado: caja.total_esperado, resumen: caja.resumen
+    } : null;
+    try { sessionStorage.setItem(key, JSON.stringify({ caja: safe })); } catch {}
+}
+
+function setCajaDataStatus(message) {
+    const status = document.getElementById('caja-data-status');
+    if (status) {
+        status.textContent = message;
+        status.hidden = !message;
     }
 }
 
+async function loadCajaActive() {
+    const owner = APP_STATE.currentUser;
+    const revision = cajaRevision;
+    const response = await fetch(`${BASE_API_URL}/caja/activa`, { silent: true });
+    if (!response.ok) {
+        if ([401, 403].includes(response.status) && owner === APP_STATE.currentUser) {
+            APP_STATE.cajaActiva = null;
+            APP_STATE.cajaHistorial = [];
+            APP_STATE.cajaHistorySummary = null;
+            APP_STATE.cajaReportHistory = null;
+            const key = cajaCacheKey();
+            if (key) sessionStorage.removeItem(key);
+        }
+        throw new Error('No se pudo actualizar la caja activa.');
+    }
+    const data = await response.json();
+    if (owner !== APP_STATE.currentUser || revision !== cajaRevision) return;
+    APP_STATE.cajaActiva = data.caja || null;
+    const fromCache = response.headers.get('X-Allfix-Cache') === '1';
+    if (!fromCache) rememberCaja(APP_STATE.cajaActiva);
+    setCajaDataStatus(fromCache ? 'Datos guardados · Pendiente de actualización' : '');
+}
 
+function restoreCajaForDisplay() {
+    if (!APP_STATE.currentUser || APP_STATE.cajaActiva) return false;
+    let cache = window.AllfixOffline?.cachedCaja?.();
+    const key = cajaCacheKey();
+    if (!cache && key) {
+        try { cache = JSON.parse(sessionStorage.getItem(key)); } catch {}
+    }
+    if (!cache?.caja) return false;
+    APP_STATE.cajaActiva = cache.caja;
+    setCajaDataStatus('Datos guardados · Pendiente de actualización');
+    return true;
+}
+
+async function refreshCajaView() {
+    const owner = APP_STATE.currentUser;
+    await loadCaja();
+    if (!owner || APP_STATE.currentUser !== owner || document.getElementById('view-caja')?.classList.contains('hidden')) return;
+    await Promise.allSettled([loadCajaSummaryHistory(), loadCajaElectronicPayments()]);
+}
+
+async function loadCaja() {
+    const owner = APP_STATE.currentUser;
+    if (!owner) return;
+    if (cajaReadFlight?.owner === owner) return cajaReadFlight.promise;
+    if (restoreCajaForDisplay() && !document.getElementById('view-caja')?.classList.contains('hidden')) renderCaja();
+    setCajaDataStatus(APP_STATE.cajaActiva || APP_STATE.cajaHistorial.length ? 'Datos guardados · Pendiente de actualización' : 'Actualizando Caja…');
+    const flight = { owner };
+    cajaReadFlight = flight;
+    const renderVisible = (render) => {
+        if (APP_STATE.currentUser === owner && !document.getElementById('view-caja')?.classList.contains('hidden')) render();
+    };
+    flight.promise = Promise.allSettled([
+        loadCajaActive().finally(() => renderVisible(renderCajaActiva)),
+        loadCajaHistoryPage().then(() => renderVisible(renderCajaHistorial))
+    ]).then(results => {
+        if (results.some(result => result.status === 'rejected') && owner === APP_STATE.currentUser) {
+            setCajaDataStatus('Actualización pendiente. Comprueba tu conexión.');
+        }
+    }).finally(() => {
+        if (cajaReadFlight === flight) cajaReadFlight = null;
+    });
+    return flight.promise;
+}
+
+async function loadCajaHistoryPage(page = APP_STATE.cajaHistoryPage || 1) {
+    const owner = APP_STATE.currentUser;
+    const response = await fetch(`${BASE_API_URL}/caja/historial?page=${page}`, { silent: true });
+    if (!response.ok) throw new Error('No se pudo actualizar el historial.');
+    const data = await response.json();
+    if (owner !== APP_STATE.currentUser) return;
+    APP_STATE.cajaHistoryPage = page;
+    APP_STATE.cajaHistoryHasMore = Array.isArray(data) ? data.length > page * 20 : data.hasMore;
+    APP_STATE.cajaHistorial = Array.isArray(data) ? data.slice((page - 1) * 20, page * 20) : data.rows;
+}
+
+async function loadCajaSummaryHistory() {
+    const owner = APP_STATE.currentUser;
+    const response = await fetch(`${BASE_API_URL}/caja/historial`, { silent: true });
+    if (!response.ok) throw new Error('No se pudieron actualizar los totales del historial.');
+    const rows = await response.json();
+    if (owner === APP_STATE.currentUser) {
+        APP_STATE.cajaHistorySummary = rows;
+        renderCajaHistorySummary();
+    }
+}
+
+async function loadCajaReportHistory() {
+    const owner = APP_STATE.currentUser;
+    const [response, paymentResponse] = await Promise.all([
+        fetch(`${BASE_API_URL}/caja/historial?movimientos=1`, { silent: true }),
+        fetch(`${BASE_API_URL}/caja/pagos-electronicos?reporte=1`, { silent: true })
+    ]);
+    if (!response.ok) throw new Error('No se pudieron confirmar los movimientos del reporte.');
+    if (!paymentResponse.ok && paymentResponse.status !== 404) throw new Error('No se pudieron confirmar los pagos electrónicos.');
+    const rows = await response.json();
+    const reports = await Promise.all(rows.map(async row => {
+        if (Array.isArray(row.movimientos)) return row;
+        const detail = await fetch(`${BASE_API_URL}/caja/${row.id}`, { silent: true });
+        if (!detail.ok) throw new Error('No se pudo obtener un corte del reporte.');
+        return detail.json();
+    }));
+    const electronic = paymentResponse.ok ? await paymentResponse.json() : [];
+    if (owner === APP_STATE.currentUser) {
+        APP_STATE.cajaReportHistory = reports;
+        APP_STATE.cajaReportElectronicPayments = electronic;
+    }
+}
+
+async function loadCajaElectronicPayments() {
+    const owner = APP_STATE.currentUser;
+    const response = await fetch(`${BASE_API_URL}/caja/pagos-electronicos`, { silent: true });
+    if (!response.ok || owner !== APP_STATE.currentUser) return;
+    const rows = await response.json();
+    if (owner !== APP_STATE.currentUser) return;
+    const panel = document.getElementById('caja-electronic-payments');
+    if (!panel) return;
+    panel.hidden = !rows.length;
+    const list = document.getElementById('caja-electronic-payment-list');
+    list.replaceChildren(...rows.map(row => {
+        const item = document.createElement('li');
+        item.textContent = `${cajaDate(row.created_at)} · ${row.descripcion} · ${row.metodo_pago} · ${formatCurrency(row.monto)}`;
+        return item;
+    }));
+}
 
 async function loadEventos() {
     const response = await fetch(`${BASE_API_URL}/calendario/orders`);
@@ -1645,7 +1806,39 @@ async function loadGarantias() {
 // ==========================================
 // RENDER: DASHBOARD
 // ==========================================
+function getDashboardGreeting(user, now = new Date(), timeZone = ESTABLISHMENT_CONFIG.timeZone) {
+    if (!user) return '';
+    let hour = now.getHours();
+    if (timeZone) {
+        try {
+            hour = Number(new Intl.DateTimeFormat('es-MX', { timeZone, hour: 'numeric', hourCycle: 'h23' }).format(now));
+        } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+        }
+    }
+    const greeting = hour < 6 || hour >= 19 ? 'buenas noches' : hour < 12 ? 'buenos días' : 'buenas tardes';
+    const name = String(user.nombre || user.name || user.username || '').trim();
+    return name ? `Hola, ${greeting}, ${name}` : `Hola, ${greeting}`;
+}
+
+function refreshDashboardGreeting() {
+    const greeting = getDashboardGreeting(APP_STATE.currentUser);
+    const heading = document.getElementById('dashboard-greeting');
+    if (heading) {
+        heading.hidden = !greeting;
+        if (heading.textContent !== greeting) heading.textContent = greeting;
+    }
+    const androidHeading = document.querySelector('.ah-greeting h1');
+    if (androidHeading && androidHeading.textContent !== greeting) androidHeading.textContent = greeting;
+}
+
+setInterval(refreshDashboardGreeting, 15000);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshDashboardGreeting();
+});
+
 function renderDashboard() {
+    refreshDashboardGreeting();
     const cajaState = document.getElementById('dash-caja-state');
     if (cajaState) cajaState.textContent = APP_STATE.cajaActiva ? 'Abierta' : 'Cerrada';
     // 1. Contar estados
@@ -2235,7 +2428,7 @@ function renderOrdenes() {
             const device = [o.deviceType, o.brand, o.model].filter(Boolean).join(' ') || 'Equipo sin especificar';
             const issue = o.servicio_solicitado || o.falla_reportada || 'Revisión general';
             const total = Number(o.costo_real || o.costo_estimado || 0);
-            const paymentStatus = normalizeText(o.estado_pago) === 'pagado' ? 'Pagado' : 'Pendiente';
+            const paymentStatus = orderFinancialLabel(o);
             const tr = document.createElement('tr');
             tr.innerHTML = `
                 <td data-label="Orden">
@@ -2403,7 +2596,10 @@ window.openAdditionalRepairModal = function(orderId) {
         return;
     }
 
-    document.getElementById('additional-repair-form')?.reset();
+    const form = document.getElementById('additional-repair-form');
+    form?.reset();
+    if (form) form.dataset.orderVersion = order.repair_version || '';
+    document.getElementById('receipt-modal')?.classList.add('hidden');
     setInputValue('additional-repair-order-id', order.id);
     setInputValue('additional-repair-price', '0');
     setInputValue('additional-repair-part-qty', '1');
@@ -2461,6 +2657,7 @@ document.getElementById('additional-repair-modal')?.addEventListener('click', ev
 });
 document.getElementById('additional-repair-form')?.addEventListener('submit', withFormFeedback(async event => {
     event.preventDefault();
+    const form = event.currentTarget;
     const orderId = Number(getInputValue('additional-repair-order-id'));
     const descripcion = getInputValue('additional-repair-description').trim();
     const precio = Number(getInputValue('additional-repair-price'));
@@ -2476,24 +2673,27 @@ document.getElementById('additional-repair-form')?.addEventListener('submit', wi
         saveButton.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Guardando...';
     }
     try {
-        const response = await fetch(`${BASE_API_URL}/ordenes/${orderId}/reparaciones-adicionales`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                descripcion,
-                precio,
-                refacciones: ADDITIONAL_REPAIR_PARTS.map(part => ({
-                    producto_id: part.producto_id,
-                    cantidad: part.cantidad,
-                    precio_unitario: part.precio_unitario
-                }))
-            })
+        const url = `${BASE_API_URL}/ordenes/${orderId}/reparaciones-adicionales`;
+        const payload = {
+            descripcion, precio, version: form.dataset.orderVersion,
+            refacciones: ADDITIONAL_REPAIR_PARTS.map(part => ({
+                producto_id: part.producto_id, cantidad: part.cantidad, precio_unitario: part.precio_unitario
+            }))
+        };
+        const operation = await formOperation(form, url, payload);
+        const response = await fetch(url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+            body: operation.body
         });
-        const result = await response.json().catch(() => ({}));
+        const result = await response.json();
+        settleFormOperation(form, response);
         if (!response.ok) throw new Error(result.error || 'No se pudo agregar la reparación.');
 
         closeAdditionalRepairModal();
-        await loadAllData();
+        await Promise.allSettled([loadOrdenes(), ...(payload.refacciones.length ? [loadInventario()] : [])]);
+        renderOrdenes();
+        window.AllfixReferenceUI?.invalidateDetail(orderId);
+        void window.AllfixReferenceUI?.loadDetail(orderId);
         AllfixUI.notify(`Reparación agregada a ${result.folio}. Nuevo total: ${formatCurrency(result.costo_real)}.`);
     } catch (error) {
         AllfixUI.notify(error.message || 'No se pudo agregar la reparación.');
@@ -3268,24 +3468,11 @@ function validateOrderWizardStep(step) {
     if (step === 1) {
         const clientId = document.getElementById('order-form')?.dataset.selectedClientId || '';
         const clientName = buildClientFullName();
-        if (!clientId && !getInputValue('form-order-id') && document.querySelector('input[name=client_type]:checked')?.value === 'existing') {
-        AllfixUI.notify('Selecciona un cliente de la lista.');
-        return false;
-    }
-    if (!clientId && !clientName) {
+        if (!clientId && !clientName) {
             showOrderWizardError('Escribe el nombre del cliente o selecciona un cliente existente.', 'form-client-name');
             return false;
         }
-        const duplicateMatch = checkClientDuplicateState();
-        if (duplicateMatch) {
-            showOrderWizardError(
-                duplicateMatch.type === 'strong'
-                    ? 'Selecciona el cliente existente antes de continuar.'
-                    : 'Confirma si deseas usar el cliente existente o continuar como nuevo.',
-                'form-client-name'
-            );
-            return false;
-        }
+
     }
 
     if (step === 2) {
@@ -3824,20 +4011,8 @@ function validateOrderMinimums() {
     const falla = getInputValue('form-falla-reportada').trim();
     const service = getInputValue('form-servicio-solicitado').trim();
 
-    if (!clientId && !getInputValue('form-order-id') && document.querySelector('input[name=client_type]:checked')?.value === 'existing') {
-        AllfixUI.notify('Selecciona un cliente de la lista.');
-        return false;
-    }
     if (!clientId && !clientName) {
         AllfixUI.notify('Escribe el nombre del cliente o selecciona un cliente existente.');
-        document.getElementById('form-client-name')?.focus();
-        return false;
-    }
-    const duplicateMatch = checkClientDuplicateState();
-    if (duplicateMatch) {
-        AllfixUI.notify(duplicateMatch.type === 'strong'
-            ? 'Ya existe un cliente registrado con este telefono. Usa el cliente existente.'
-            : 'Revisa la posible coincidencia de cliente antes de guardar.');
         document.getElementById('form-client-name')?.focus();
         return false;
     }
@@ -3864,7 +4039,6 @@ function openOrderModal(editing = false) {
     document.getElementById('order-form').reset();
     document.getElementById('order-form').dataset.currentPhotos = JSON.stringify(getOrderPhotos({}));
     document.getElementById('order-form').dataset.selectedClientId = '';
-    document.getElementById('order-form').dataset.allowDuplicateClient = '';
     document.getElementById('form-order-id').value = '';
     document.getElementById('form-order-status').value = 'Recibido';
     document.getElementById('form-order-status').dispatchEvent(new Event('change'));
@@ -3927,7 +4101,6 @@ function initClientAutocomplete() {
     const lastNamesInput = document.getElementById('form-client-lastnames');
     const phoneInput = document.getElementById('form-client-phone');
     const useDuplicateButton = document.getElementById('btn-use-duplicate-client');
-    const continueNewButton = document.getElementById('btn-continue-new-client');
     let searchDebounce = null;
     let duplicateDebounce = null;
 
@@ -3980,8 +4153,9 @@ function initClientAutocomplete() {
 
     [nameInput, lastNamesInput, phoneInput].forEach(input => {
         input?.addEventListener('input', () => {
-            const form = document.getElementById('order-form');
-            if (form) form.dataset.allowDuplicateClient = '';
+            if ((input === nameInput || input === lastNamesInput) && !getInputValue('form-order-id')) {
+                document.getElementById('order-form').dataset.selectedClientId = '';
+            }
             if (input === lastNamesInput) syncClientLastNameFields();
             clearTimeout(duplicateDebounce);
             duplicateDebounce = setTimeout(() => checkClientDuplicateState(), 300);
@@ -3996,12 +4170,6 @@ function initClientAutocomplete() {
         }
     });
 
-    continueNewButton?.addEventListener('click', () => {
-        const form = document.getElementById('order-form');
-        if (form) form.dataset.allowDuplicateClient = 'true';
-        hideClientDuplicateAlert();
-    });
-
     document.addEventListener('click', (e) => {
         if (!searchInput.contains(e.target) && !resultsDropdown.contains(e.target)) {
             resultsDropdown.classList.add('hidden');
@@ -4013,7 +4181,6 @@ function clearClientInputs() {
     const form = document.getElementById('order-form');
     if (form) {
         form.dataset.selectedClientId = '';
-        form.dataset.allowDuplicateClient = '';
     }
     setInputValue('form-client-name', '');
     setInputValue('form-client-lastnames', '');
@@ -4037,7 +4204,6 @@ function populateClientInputs(c) {
     const form = document.getElementById('order-form');
     if (form) {
         form.dataset.selectedClientId = c.id || '';
-        form.dataset.allowDuplicateClient = '';
     }
     const splitName = splitFullClientName(c.nombre || '');
     const apellidoPaterno = c.apellido_paterno || splitName.apellidoPaterno || '';
@@ -4083,38 +4249,19 @@ function showClientDuplicateAlert(match) {
     const title = document.getElementById('client-duplicate-title');
     const message = document.getElementById('client-duplicate-message');
     const found = document.getElementById('client-duplicate-match');
-    const continueButton = document.getElementById('btn-continue-new-client');
     const phone = match.client.telefono || match.client.telefono_principal || '';
 
-    if (title) title.textContent = match.type === 'strong'
-        ? 'Ya existe un cliente registrado con este telefono.'
-        : 'Encontramos un cliente con datos similares.';
-    if (message) message.textContent = match.type === 'strong'
-        ? 'Reutiliza el cliente existente para evitar duplicados.'
-        : 'Puede ser un homonimo. Revisa la coincidencia antes de continuar.';
+    if (title) title.textContent = 'Cliente sugerido';
+    if (message) message.textContent = 'Selecciona la coincidencia si corresponde, o registra la orden con el nombre capturado.';
     if (found) found.textContent = `${getClientDisplayName(match.client)} - ${maskClientPhone(phone)}`;
-    if (continueButton) continueButton.classList.toggle('hidden', match.type === 'strong');
     alertBox.classList.remove('hidden');
 }
 
 function checkClientDuplicateState() {
-    hideClientExistingSelectedNotice();
     const form = document.getElementById('order-form');
-    const radioNew = document.querySelector('input[name="client_type"][value="new"]');
-    const match = findClientDuplicateFromInputs();
-
-    if (!match) {
-        hideClientDuplicateAlert();
-        return null;
-    }
-
-    if (radioNew?.checked && form?.dataset.allowDuplicateClient !== 'true') {
-        showClientDuplicateAlert(match);
-        return match;
-    }
-
-    hideClientDuplicateAlert();
-    return null;
+    const match = form?.dataset.selectedClientId ? null : findClientDuplicateFromInputs();
+    if (match) showClientDuplicateAlert(match);
+    else hideClientDuplicateAlert();
 }
 
 function updateLockVisibility() {
@@ -4881,6 +5028,9 @@ function initOrderRegistration() {
             clientAddress: getInputValue('form-client-address') || null,
             clientPreferredContact: getRadioValue('client_contact_method', 'WhatsApp'),
             clientRemarks: null,
+            noticeName: getInputValue('form-notice-name') || null,
+            noticePhone: getInputValue('form-notice-phone') || null,
+            deviceLinePhone: getInputValue('form-device-line-phone') || null,
 
             // Equipo
             deviceType: document.getElementById('form-device-type').value,
@@ -4972,14 +5122,19 @@ function initOrderRegistration() {
                 method = 'PUT';
             }
 
+            const operation = isEditing ? null : await formOperation(orderForm, url, orderData);
             const response = await fetch(url, {
-                method: method,
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(orderData)
+                method,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(operation ? { 'Idempotency-Key': operation.key } : {})
+                },
+                body: operation?.body || JSON.stringify(orderData)
             });
 
             if (response.ok) {
                 const finalOrder = await response.json();
+                if (!isEditing) settleFormOperation(orderForm, response);
                 AllfixUI.notify(isEditing ? 'Orden actualizada correctamente.' : 'Orden creada con éxito.');
                 orderModal.classList.add('hidden');
                 loadAllData();
@@ -4990,10 +5145,11 @@ function initOrderRegistration() {
                 }
             } else {
                 const err = await response.json();
+                if (!isEditing) settleFormOperation(orderForm, response);
                 AllfixUI.notify('Error al registrar orden: ' + err.error);
             }
         } catch (err) {
-            console.error('Error de red:', err);
+            AllfixUI.notify(err.message === 'Failed to fetch' ? 'Orden sin confirmar. Reintenta con los mismos datos.' : err.message);
         }
     }));
 
@@ -5038,8 +5194,12 @@ async function editOrderDetails(id) {
     setRadioValue('client_contact_method', o.clientPreferredContact || 'WhatsApp');
     document.getElementById('order-form').dataset.selectedClientId = o.clientId || '';
 
+    setInputValue('form-notice-name', o.noticeName || '');
+    setInputValue('form-notice-phone', o.noticePhone || '');
+    setInputValue('form-device-line-phone', o.deviceLinePhone || '');
+
     // Cargar datos del cliente si existen en el estado
-    const c = o.clientId == null ? null : APP_STATE.clientes.find(cli => String(cli.id) === String(o.clientId));
+    const c = o.clientId ? APP_STATE.clientes.find(cli => String(cli.id) === String(o.clientId)) : null;
     if (c) {
         populateClientInputs(c);
     }
@@ -5626,6 +5786,110 @@ function getConfiguredTicketPaper() {
     return detectConfiguredTicketPaper();
 }
 
+function orderFinancialLabel(order) {
+    if (normalizeText(order.estado_pago) === 'pagado') return 'Pagado';
+    return Number(order.anticipo) > 0 ? 'Pago parcial' : 'Pendiente';
+}
+
+function renderOrderRepairPanel(order) {
+    const current = order.reparaciones_adicionales || [];
+    const cancelled = order.reparaciones_canceladas || [];
+    const total = order.costo_real ?? order.costo_estimado;
+    const advances = Number(order.anticipo || 0);
+    const label = order._sync ? 'Pago por confirmar' : orderFinancialLabel(order);
+    const paid = label === 'Pagado';
+    const pending = total == null ? null : Math.max(0, (Math.round(Number(total) * 100) - Math.round(advances * 100)) / 100);
+    const primary = total == null ? null : Math.max(0,
+        (Math.round(Number(total) * 100) - current.reduce((sum, line) => sum + Math.round(Number(line.precio) * 100), 0)) / 100);
+    const closed = ['Entregado', 'Cancelado', 'Cerrado'].includes(order.status);
+    const canEdit = !closed && order.repair_version && !order._sync && Number(order.id) > 0;
+    const canEditPrice = ['Administrador', 'Recepcionista'].includes(APP_STATE.currentRole);
+    const price = value => value == null ? 'Por definir' : formatCurrency(value);
+    const list = [...current, ...cancelled].map(line => {
+        const refundCents = total == null ? 0 : Math.round(advances * 100)
+            - (Math.round(Number(total) * 100) - Math.round(Number(line.precio) * 100));
+        const canRefund = APP_STATE.currentRole === 'Administrador' && refundCents > 0;
+        return `
+        <li><strong>${escapeHtml(line.descripcion)}</strong> · ${price(line.precio)}
+            ${line.estado_reparacion ? ` · ${escapeHtml(line.estado_reparacion)}` : ''}
+            ${line.cancelada_en ? `<p>${escapeHtml(line.motivo_cancelacion || '')}</p>` : ''}
+            ${canEdit && !line.cancelada_en ? `<details><summary>Administrar reparación</summary>
+                <form data-repair-change data-order="${Number(order.id)}" data-line="${Number(line.id)}" data-version="${escapeHtml(order.repair_version)}">
+                    ${canEditPrice ? `<label>Descripción <input name="description" class="form-control" value="${escapeHtml(line.descripcion)}" maxlength="1200"></label>
+                    <label>Precio <input name="price" class="form-control" value="${Number(line.precio)}" type="number" min="0.01" step="0.01"></label>
+                    <button class="btn btn-sm btn-secondary" type="submit" value="edit">Guardar cambios</button>` : ''}
+                    <label>Estado <select class="form-select" name="status">
+                        <option value="">Seleccionar</option>
+                        <option>Pendiente</option><option>Realizada</option>
+                    </select></label>
+                    <button class="btn btn-sm btn-secondary" type="submit" value="status">Confirmar estado</button>
+                    ${canEditPrice ? `<label>Motivo de cancelación <input name="reason" class="form-control" maxlength="1200"></label>
+                    <button class="btn btn-sm btn-secondary" type="submit" value="cancel">Cancelar reparación</button>` : ''}
+                    ${canRefund ? `<button class="btn btn-sm btn-secondary" type="submit" value="cancel-refund" data-refund="${refundCents}">Registrar devolución de ${price(refundCents / 100)} y cancelar</button>` : ''}
+                    <p role="status"></p>
+                </form></details>` : ''}
+        </li>`;
+    }).join('');
+    return `<section class="card"><div class="card-body"><h3>Reparaciones del equipo</h3>
+        <p><strong>Principal</strong> · ${escapeHtml(order.servicio_solicitado || 'Sin descripción') } · ${price(primary)}</p>
+        ${list ? `<ul>${list}</ul>` : ''}
+        <p><strong>${label}</strong> · Total ${price(total)} · Pago recibido ${price(paid ? total : advances)} · Saldo ${price(paid ? 0 : pending)}</p>
+        ${canEditPrice && !closed && !paid && Number(order.id) > 0 ? `<button type="button" class="btn btn-sm btn-secondary" onclick="openAdditionalRepairModal(${Number(order.id)})">Añadir reparación adicional</button>` : ''}
+        </div></section>`;
+}
+
+document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (!form.matches('[data-repair-change]')) return;
+    event.preventDefault();
+    if (form.getAttribute('aria-busy') === 'true') return;
+    const status = form.querySelector('[role="status"]');
+    const fields = new FormData(form);
+    const { order, line, version } = form.dataset;
+    const action = event.submitter?.value;
+    if (!action) return;
+    const payload = { action, version };
+    if (action === 'edit') Object.assign(payload, { description: fields.get('description'), price: fields.get('price') });
+    if (action === 'status') payload.status = fields.get('status');
+    if (action === 'cancel' || action === 'cancel-refund') payload.reason = fields.get('reason');
+    if (action === 'cancel-refund') {
+        payload.refundCents = Number(event.submitter.dataset.refund);
+        if (!payload.reason?.trim()) { status.textContent = 'Indica el motivo de cancelación.'; return; }
+        form.setAttribute('aria-busy', 'true');
+        const confirmed = await AllfixUI.confirm(`¿Confirmas que entregaste o realizaste la devolución de ${formatCurrency(payload.refundCents / 100)} por el mismo método del cobro original?`);
+        if (!confirmed) { form.removeAttribute('aria-busy'); return; }
+    }
+    const url = `${BASE_API_URL}/ordenes/${order}/reparaciones-adicionales/${line}/cambio`;
+    form.setAttribute('aria-busy', 'true');
+    status.textContent = 'Guardando…';
+    try {
+        const operation = await formOperation(form, url, payload);
+        const response = await fetch(url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+            body: operation.body
+        });
+        const result = await response.json();
+        settleFormOperation(form, response);
+        if (!response.ok) throw new Error(result.error || 'No se pudo guardar la reparación.');
+        status.textContent = 'Reparación actualizada.';
+        const detailResponse = await fetch(`${BASE_API_URL}/ordenes/${order}`);
+        if (!detailResponse.ok) return;
+        const detail = await detailResponse.json();
+        const index = APP_STATE.ordenes.findIndex(item => String(item.id) === order);
+        if (index >= 0) APP_STATE.ordenes[index] = detail;
+        if (form.closest('#receipt-order-repairs')) {
+            await viewOrderDetails(Number(order));
+        } else {
+            window.AllfixReferenceUI?.loadDetail(Number(order));
+        }
+        renderOrdenes();
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        form.removeAttribute('aria-busy');
+    }
+});
+
 async function viewOrderDetails(id, options = {}) {
     receiptModal.classList.remove('sale-ticket-only');
     setReceiptPrintLabels('ticket del cliente');
@@ -5638,6 +5902,11 @@ async function viewOrderDetails(id, options = {}) {
 
     const o = await response.json();
     APP_STATE.selectedOrderForReceipt = o;
+    const repairs = document.getElementById('receipt-order-repairs');
+    if (repairs) {
+        repairs.innerHTML = renderOrderRepairPanel(o);
+        repairs.hidden = false;
+    }
 
     // Inyectar Datos del Establecimiento dinámicos
     document.getElementById('ticket-rec-business-name').innerText = ESTABLISHMENT_CONFIG.name.toUpperCase();
@@ -5683,7 +5952,7 @@ async function viewOrderDetails(id, options = {}) {
     // Dinero
     const costEst = Number(o.costo_estimado || 0);
     const adv = Number(o.anticipo || 0);
-    const pending = Math.max(costEst - adv, 0);
+    const pending = orderFinancialLabel(o) === 'Pagado' ? 0 : Math.max(costEst - adv, 0);
     const hasCostEstimate = o.pendiente_presupuesto || costEst > 0;
     const hasAdvance = adv > 0;
     const hasPending = o.pendiente_presupuesto || costEst > 0 || adv > 0;
@@ -5691,6 +5960,7 @@ async function viewOrderDetails(id, options = {}) {
     setReceiptFieldText('ticket-val-parts', Number(o.total_refacciones || o.costo_refaccion || 0) > 0 ? `$${Number(o.total_refacciones || o.costo_refaccion).toFixed(2)}` : '', { zeroIsEmpty: true });
     setReceiptFieldText('ticket-val-cost-est', o.pendiente_presupuesto ? 'Pendiente de presupuesto' : (hasCostEstimate ? `$${costEst.toFixed(2)}` : ''));
     setReceiptFieldText('ticket-val-advance', hasAdvance ? `$${adv.toFixed(2)}` : '', { zeroIsEmpty: true });
+    setReceiptFieldText('ticket-val-payment-state', orderFinancialLabel(o));
     setReceiptFieldText('ticket-val-pending', o.pendiente_presupuesto ? 'Por definir' : (hasPending ? `$${pending.toFixed(2)}` : ''), { zeroIsEmpty: true });
     setReceiptFieldText('ticket-val-commitment-date', o.estimatedDate || 'Por confirmar');
     const ticketOrderObservations = hasReceiptValue(o.publicRemarks)
@@ -5727,6 +5997,7 @@ async function viewOrderDetails(id, options = {}) {
 }
 
 document.getElementById('btn-show-ticket-recepcion').addEventListener('click', () => {
+    document.getElementById('receipt-order-repairs')?.classList.remove('hidden');
     document.getElementById('btn-show-ticket-recepcion').className = 'btn btn-sm btn-primary active';
     document.getElementById('btn-show-ticket-venta').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-etiqueta-pequena').className = 'btn btn-sm btn-secondary';
@@ -5738,6 +6009,7 @@ document.getElementById('btn-show-ticket-recepcion').addEventListener('click', (
 });
 
 document.getElementById('btn-show-ticket-venta').addEventListener('click', () => {
+    document.getElementById('receipt-order-repairs')?.classList.add('hidden');
     document.getElementById('btn-show-ticket-recepcion').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-ticket-venta').className = 'btn btn-sm btn-primary active';
     document.getElementById('btn-show-etiqueta-pequena').className = 'btn btn-sm btn-secondary';
@@ -5749,6 +6021,7 @@ document.getElementById('btn-show-ticket-venta').addEventListener('click', () =>
 });
 
 document.getElementById('btn-show-etiqueta-pequena').addEventListener('click', () => {
+    document.getElementById('receipt-order-repairs')?.classList.add('hidden');
     document.getElementById('btn-show-ticket-recepcion').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-ticket-venta').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-etiqueta-pequena').className = 'btn btn-sm btn-primary active';
@@ -5760,6 +6033,7 @@ document.getElementById('btn-show-etiqueta-pequena').addEventListener('click', (
 });
 
 document.getElementById('btn-show-ticket-corte')?.addEventListener('click', () => {
+    document.getElementById('receipt-order-repairs')?.classList.add('hidden');
     document.getElementById('btn-show-ticket-recepcion').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-ticket-venta').className = 'btn btn-sm btn-secondary';
     document.getElementById('btn-show-etiqueta-pequena').className = 'btn btn-sm btn-secondary';
@@ -6072,6 +6346,17 @@ async function editStockItem(id) {
 // RENDER: CAJA
 // ==========================================
 function initCaja() {
+    for (const [id, change] of [['caja-history-prev', -1], ['caja-history-next', 1]]) {
+        document.getElementById(id)?.addEventListener('click', async () => {
+            const page = (APP_STATE.cajaHistoryPage || 1) + change;
+            const previous = document.getElementById('caja-history-prev');
+            const next = document.getElementById('caja-history-next');
+            previous.disabled = next.disabled = true;
+            try { await loadCajaHistoryPage(page); }
+            catch (error) { AllfixUI.notify(error.message); }
+            finally { renderCajaHistorial(); }
+        });
+    }
     document.getElementById('caja-open-form')?.addEventListener('submit', withFormFeedback(async (event) => {
         event.preventDefault();
         const monto = Number(document.getElementById('caja-monto-inicial')?.value || 0);
@@ -6085,6 +6370,7 @@ function initCaja() {
                 AllfixUI.notify(data.error || 'No se pudo abrir caja.');
                 return;
             }
+            cajaRevision++;
             APP_STATE.cajaActiva = data.caja || null;
             await loadCaja();
             renderCaja();
@@ -6112,16 +6398,14 @@ function initCaja() {
     document.getElementById('caja-movement-date-filter')?.addEventListener('change', () => renderCajaMovimientos());
 }
 
+const cajaDateFormat = new Intl.DateTimeFormat('es-MX', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+});
+
 function cajaDate(value) {
     if (!value) return 'Sin fecha';
     const date = new Date(String(value).replace(' ', 'T'));
-    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('es-MX', {
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit'
-    });
+    return Number.isNaN(date.getTime()) ? String(value) : cajaDateFormat.format(date);
 }
 
 function cajaTypeLabel(type = '') {
@@ -6191,6 +6475,12 @@ function getCajaSummary(caja = APP_STATE.cajaActiva) {
 }
 
 function renderCaja() {
+    renderCajaActiva();
+    renderCajaHistorial();
+    renderCajaHistorySummary();
+}
+
+function renderCajaActiva() {
     const caja = APP_STATE.cajaActiva;
     document.getElementById('caja-open-card')?.classList.toggle('hidden', Boolean(caja));
     document.getElementById('caja-active-card')?.classList.toggle('hidden', !caja);
@@ -6214,8 +6504,6 @@ function renderCaja() {
     }
 
     renderCajaMovimientos();
-    renderCajaHistorial();
-    renderCajaHistorySummary();
 }
 
 function renderCajaMovimientos(movimientos = APP_STATE.cajaActiva?.movimientos || [], tableId = 'caja-movimientos-table') {
@@ -6267,6 +6555,16 @@ function renderCajaHistorial() {
     if (!tbody) return;
     const rows = APP_STATE.cajaHistorial || [];
 
+    const page = APP_STATE.cajaHistoryPage || 1;
+    const next = Boolean(APP_STATE.cajaHistoryHasMore);
+    const pager = document.getElementById('caja-history-pagination');
+    if (pager) {
+        pager.hidden = page === 1 && !next;
+        document.getElementById('caja-history-page').textContent = `P?gina ${page}`;
+        document.getElementById('caja-history-prev').disabled = page === 1;
+        document.getElementById('caja-history-next').disabled = !next;
+    }
+
     if (!rows.length) {
         tbody.innerHTML = `
             <tr>
@@ -6303,7 +6601,8 @@ function renderCajaHistorial() {
 }
 
 function renderCajaHistorySummary() {
-    const rows = APP_STATE.cajaHistorial || [];
+    const rows = APP_STATE.cajaHistorySummary;
+    if (!rows) return;
     const totals = rows.reduce((acc, caja) => {
         acc.fondo += Number(caja.monto_inicial || 0);
         acc.ingresos += Number(caja.total_ingresos || 0);
@@ -6327,9 +6626,13 @@ function openCajaMovementModal(type) {
     }
     const isEntrada = type === 'entrada_manual';
     setTextContent('caja-movement-title', isEntrada ? 'Registrar entrada de efectivo' : 'Registrar salida de efectivo');
-    document.getElementById('caja-movement-type').value = type;
-    document.getElementById('caja-movement-amount').value = '';
-    document.getElementById('caja-movement-description').value = '';
+    const form = document.getElementById('caja-movement-form');
+    const pending = pendingFormOperations.get(form);
+    const owned = pending?.scope === `${APP_STATE.currentUser?.negocio_id}:${APP_STATE.currentUser?.id}` ? pending : null;
+    const data = owned ? JSON.parse(owned.body) : null;
+    document.getElementById('caja-movement-type').value = owned ? (owned.url.endsWith('/salida') ? 'salida_manual' : 'entrada_manual') : type;
+    document.getElementById('caja-movement-amount').value = data?.monto ?? '';
+    document.getElementById('caja-movement-description').value = data?.descripcion ?? '';
     document.getElementById('caja-movement-modal')?.classList.remove('hidden');
 }
 
@@ -6337,30 +6640,106 @@ function closeCajaMovementModal() {
     document.getElementById('caja-movement-modal')?.classList.add('hidden');
 }
 
+const pendingFormOperations = new WeakMap();
+
+async function formOperation(form, url, payload) {
+    const body = JSON.stringify(payload);
+    const owner = APP_STATE.currentUser;
+    const scope = `${owner?.negocio_id}:${owner?.id}`;
+    const storageKey = `allfix:pending:${scope}:${form.id || url}`;
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(url + '\n' + body));
+    const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch { /* Session storage may be unavailable. */ }
+    const pending = pendingFormOperations.get(form);
+    const previous = pending?.scope === scope ? pending : saved;
+    if (previous && previous.fingerprint !== fingerprint) {
+        throw new Error('Hay un envío por confirmar. Restaura los datos originales y reintenta para verificarlo.');
+    }
+    const operation = { url, body, scope, storageKey, fingerprint, key: previous?.key || globalThis.crypto.randomUUID() };
+    pendingFormOperations.set(form, operation);
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ key: operation.key, fingerprint })); } catch {}
+    return operation;
+}
+
+function settleFormOperation(form, response) {
+    if (response.ok || [400, 404, 409, 422].includes(response.status)) {
+        const operation = pendingFormOperations.get(form);
+        if (operation) {
+            try { sessionStorage.removeItem(operation.storageKey); } catch {}
+        }
+        pendingFormOperations.delete(form);
+    }
+}
+
 async function saveCajaManualMovement(event) {
     event.preventDefault();
+    const button = event.currentTarget?.querySelector('[type="submit"]');
+    if (button?.disabled) return;
     const type = document.getElementById('caja-movement-type')?.value;
     const monto = Number(document.getElementById('caja-movement-amount')?.value || 0);
     const descripcion = document.getElementById('caja-movement-description')?.value.trim();
     const endpoint = type === 'salida_manual' ? 'salida' : 'entrada';
 
+    const label = button?.textContent;
+    if (button) {
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        button.textContent = 'Registrando…';
+    }
     try {
-        const response = await fetch(`${BASE_API_URL}/caja/${endpoint}`, {
+        const form = event.currentTarget;
+        const url = `${BASE_API_URL}/caja/${endpoint}`;
+        const operation = await formOperation(form, url, { monto, descripcion });
+        const response = await fetch(url, {
             method: 'POST',
-            body: JSON.stringify({ monto, descripcion })
+            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+            body: operation.body
         });
-        const data = await response.json().catch(() => ({}));
+        const data = await response.json();
+        settleFormOperation(form, response);
         if (!response.ok) {
             AllfixUI.notify(data.error || 'No se pudo guardar el movimiento.');
             return;
         }
-        APP_STATE.cajaActiva = data;
-        await loadCaja();
+        cajaRevision++;
+        if (data.movimiento && String(APP_STATE.cajaActiva?.id) === String(data.id)) {
+            const { movimiento, movementCount, ...confirmed } = data;
+            const movements = APP_STATE.cajaActiva.movimientos || [];
+            if (!movements.some(item => String(item.id) === String(movimiento.id))) {
+                APP_STATE.cajaActiva = { ...confirmed, movimientos: [...movements, movimiento] };
+                if (movementCount !== movements.length + 1) void loadCajaActive().then(renderCaja).catch(() => {});
+            } else {
+                void loadCajaActive().then(renderCaja).catch(() => {});
+            }
+        } else if (data.movimiento) {
+            void loadCajaActive().then(renderCaja).catch(() => {});
+        } else {
+            APP_STATE.cajaActiva = data;
+        }
+        if (data.resumen) {
+            for (const rows of [APP_STATE.cajaHistorial, APP_STATE.cajaHistorySummary]) {
+                const row = rows?.find(item => String(item.id) === String(data.id) && item.estado === 'abierta');
+                if (row) Object.assign(row, {
+                    total_ingresos: data.resumen.total_ingresos,
+                    total_salidas: data.resumen.total_salidas,
+                    total_esperado: data.total_esperado
+                });
+            }
+        }
+        APP_STATE.cajaReportHistory = null;
+        rememberCaja(APP_STATE.cajaActiva);
         renderCaja();
         closeCajaMovementModal();
     } catch (error) {
         console.error(error);
-        AllfixUI.notify('No se pudo guardar el movimiento por un error de red.');
+        AllfixUI.notify(error.message === 'Failed to fetch' ? 'Resultado sin confirmar. Reintenta con los mismos datos para verificarlo.' : error.message);
+    } finally {
+        if (button) {
+            button.disabled = false;
+            button.removeAttribute('aria-busy');
+            button.textContent = label;
+        }
     }
 }
 
@@ -6405,7 +6784,10 @@ async function closeCajaFromModal(event) {
         }
         closeCajaCloseModal();
         APP_STATE.selectedCajaForReceipt = data;
-        await loadCaja();
+        cajaRevision++;
+        APP_STATE.cajaActiva = null;
+        APP_STATE.cajaReportHistory = null;
+        await Promise.allSettled([loadCaja(), loadCajaSummaryHistory()]);
         renderCaja();
         await viewCajaDetalle(data.id);
     } catch (error) {
@@ -7446,20 +7828,21 @@ function getCurrentReportUserLabel() {
 }
 
 function getAllCajaDetails() {
-    const cajas = [...(APP_STATE.cajaHistorial || [])];
+    const cajas = [...(APP_STATE.cajaReportHistory || [])];
     if (APP_STATE.cajaActiva && !cajas.some(caja => Number(caja.id) === Number(APP_STATE.cajaActiva.id))) {
         cajas.unshift(APP_STATE.cajaActiva);
     }
     return cajas.filter(Boolean);
 }
 
-function getCajaMovementsInRange(range) {
-    return getAllCajaDetails().flatMap(caja => (caja.movimientos || []).map(movement => ({
+function getReportCajaMovements() {
+    const withCash = getAllCajaDetails().flatMap(caja => (caja.movimientos || []).map(movement => ({
         ...movement,
         caja_id: caja.id,
         caja_fecha_apertura: caja.fecha_apertura,
         caja_fecha_cierre: caja.fecha_cierre
-    }))).filter(movement => isDateInRange(movement.fecha, range));
+    })));
+    return withCash.concat(APP_STATE.cajaReportElectronicPayments || []);
 }
 
 function isReportOutgoingType(type = '') {
@@ -7543,7 +7926,8 @@ function buildReportData(range = getActiveReportRange()) {
     let salesCount = 0;
     const operations = [];
     const expenses = [];
-    const cajaMovements = getCajaMovementsInRange(range);
+    const allCajaMovements = getReportCajaMovements();
+    const cajaMovements = allCajaMovements.filter(movement => isDateInRange(movement.fecha || movement.created_at, range));
     const saleIdsWithCajaMovement = new Set(cajaMovements
         .filter(movement => movement.referencia_tipo === 'venta' && movement.referencia_id)
         .map(movement => String(movement.referencia_id)));
@@ -7551,8 +7935,10 @@ function buildReportData(range = getActiveReportRange()) {
         .filter(movement => movement.referencia_tipo === 'venta' && movement.referencia_id && isReportRepairType(movement.tipo_movimiento))
         .map(movement => String(movement.referencia_id)));
     const orderFoliosWithCajaMovement = new Set();
+    const orderIdsWithCajaMovement = new Set();
 
-    cajaMovements.forEach(movement => {
+    allCajaMovements.forEach(movement => {
+        if (movement.referencia_tipo === 'orden' && movement.referencia_id) orderIdsWithCajaMovement.add(String(movement.referencia_id));
         const description = String(movement.descripcion || '');
         const folioMatch = description.match(/[A-Z]{2,}-\d{4}-\d+/i);
         if (folioMatch) orderFoliosWithCajaMovement.add(folioMatch[0]);
@@ -7644,8 +8030,8 @@ function buildReportData(range = getActiveReportRange()) {
             paymentTotals.tarjeta += payment.tarjeta;
             paymentTotals.mixto += payment.mixto;
             operations.push({
-                timestamp: getOperationTimestamp(movement.fecha),
-                dateLabel: formatOperationDateTime(movement.fecha),
+                timestamp: getOperationTimestamp(movement.fecha || movement.created_at),
+                dateLabel: formatOperationDateTime(movement.fecha || movement.created_at),
                 concept: cajaTypeLabel(movement.tipo_movimiento),
                 typeLabel: isReportRepairType(type) ? 'Reparación' : 'Entrada',
                 badgeClass: isReportRepairType(type) ? 'bg-success' : 'bg-info',
@@ -7660,8 +8046,8 @@ function buildReportData(range = getActiveReportRange()) {
         if (outgoing) {
             totalGastos += amount;
             expenses.push({
-                timestamp: getOperationTimestamp(movement.fecha),
-                dateLabel: formatOperationDateTime(movement.fecha),
+                timestamp: getOperationTimestamp(movement.fecha || movement.created_at),
+                dateLabel: formatOperationDateTime(movement.fecha || movement.created_at),
                 concept: cajaTypeLabel(movement.tipo_movimiento),
                 amount,
                 user: movement.usuario_nombre || '-',
@@ -7673,6 +8059,7 @@ function buildReportData(range = getActiveReportRange()) {
     APP_STATE.ordenes.forEach(o => {
         const operationDate = o.pagado_en || o.fecha_entrega_real || o.fecha_actualizacion || o.dateIn;
         if (!isDateInRange(operationDate, range)) return;
+        if (orderIdsWithCajaMovement.has(String(o.id))) return;
         if (o.folio && orderFoliosWithCajaMovement.has(o.folio)) return;
         const status = normalizeText(o.status || o.estado || '');
         const appearsPaid = status.includes('entregado') || status.includes('terminado') || status.includes('pagado') || o.pagado_en;
@@ -7747,8 +8134,8 @@ function buildReportData(range = getActiveReportRange()) {
             const salida = outgoing ? amount : 0;
             runningTotal += entrada - salida;
             return {
-                timestamp: getOperationTimestamp(movement.fecha),
-                dateLabel: formatOperationDateTime(movement.fecha),
+                timestamp: getOperationTimestamp(movement.fecha || movement.created_at),
+                dateLabel: formatOperationDateTime(movement.fecha || movement.created_at),
                 typeLabel: cajaTypeLabel(movement.tipo_movimiento),
                 reference: getMovementReference(movement),
                 method: cajaMethodLabel(movement.metodo_pago),
@@ -7870,7 +8257,7 @@ function renderReportMovements(report) {
 
 function renderReportes() {
     const tableBody = document.querySelector('#reportes-details-table tbody');
-    if (!tableBody) return;
+    if (!tableBody || !APP_STATE.cajaReportHistory) return;
     tableBody.innerHTML = '';
 
     const report = buildReportData();
@@ -8875,6 +9262,8 @@ async function generateFinancialReportPDF(report) {
 }
 
 async function exportCurrentReport() {
+    try { await loadCajaReportHistory(); }
+    catch (error) { AllfixUI.notify(error.message); return; }
     const report = buildReportData();
     if (!report.operations.length && !report.movements.length && !report.cashCuts.length) {
         AllfixUI.notify('No hay operaciones para exportar en el rango seleccionado.');
@@ -9432,7 +9821,7 @@ function applyBusinessPrinterScope() {
 }
 async function loadEstablishmentConfig() {
     // Do not inherit the legacy global browser cache across sessions/businesses.
-    Object.assign(ESTABLISHMENT_CONFIG, { name: '', phone: '', address: '', terms: '', whatsapp: '', redes_sociales: '', logoUrl: '', ticketLogoUrl: '', negocio_id: null, identityUnavailable: true });
+    Object.assign(ESTABLISHMENT_CONFIG, { name: '', phone: '', address: '', terms: '', whatsapp: '', redes_sociales: '', logoUrl: '', ticketLogoUrl: '', negocio_id: null, timeZone: null, identityUnavailable: true });
 
     try {
         const response = await fetch(`${BASE_API_URL}/configuracion/negocio`);
@@ -9448,6 +9837,7 @@ async function loadEstablishmentConfig() {
                 whatsapp: serverConfig.whatsapp ?? '',
                 redes_sociales: serverConfig.redes_sociales ?? '',
                 negocio_id: serverConfig.negocio_id ?? null,
+                timeZone: serverConfig.zona_horaria ?? serverConfig.timeZone ?? serverConfig.timezone ?? null,
                 legacy_business: serverConfig.legacy_business === true,
                 identityUnavailable: false,
                 ticketPrinter: ESTABLISHMENT_CONFIG.ticketPrinter || '',
@@ -9470,12 +9860,14 @@ async function loadEstablishmentConfig() {
     }
 
     applyBusinessBranding();
+    refreshDashboardGreeting();
 }
 
 async function saveEstablishmentConfig(config) {
     const normalizedConfig = {
         name: config.name ?? config.nombre ?? ESTABLISHMENT_CONFIG.name,
         phone: config.phone ?? config.telefono ?? ESTABLISHMENT_CONFIG.phone,
+        timeZone: config.timeZone ?? ESTABLISHMENT_CONFIG.timeZone ?? '',
         address: config.address ?? config.direccion ?? ESTABLISHMENT_CONFIG.address,
         terms: config.terms ?? config.terminos_legales ?? ESTABLISHMENT_CONFIG.terms,
         logoUrl: config.logoUrl ?? config.logo_url ?? ESTABLISHMENT_CONFIG.logoUrl ?? '',
@@ -9494,6 +9886,7 @@ async function saveEstablishmentConfig(config) {
             nombre: normalizedConfig.name,
             telefono: normalizedConfig.phone,
             direccion: normalizedConfig.address,
+            zona_horaria: normalizedConfig.timeZone,
             terminos_legales: normalizedConfig.terms,
             logo_url: normalizedConfig.logoUrl,
             logo_ticket_url: normalizedConfig.ticketLogoUrl,
@@ -9538,6 +9931,7 @@ function syncConfigForms() {
     if (facebookInput) facebookInput.value = socials.facebook || '';
     if (instagramInput) instagramInput.value = socials.instagram || '';
     if (addressInput) addressInput.value = ESTABLISHMENT_CONFIG.address;
+    setInputValue('cfg-business-timezone', ESTABLISHMENT_CONFIG.timeZone || '');
     if (termsTextarea) termsTextarea.value = ESTABLISHMENT_CONFIG.terms;
     if (paperDetected) paperDetected.textContent = detectConfiguredTicketPaper().replace('mm', ' mm');
     if (printModeSelect) printModeSelect.value = ESTABLISHMENT_CONFIG.autoPrintTicket !== false ? 'direct' : 'ask';
@@ -9594,6 +9988,7 @@ function initEstablishmentConfigForm() {
                 name: nameInput.value.trim(),
                 phone: phoneInput.value.trim(),
                 address: addressInput.value.trim(),
+                timeZone: getInputValue('cfg-business-timezone').trim(),
                 terms: termsTextarea.value.trim(),
                 logoUrl,
                 whatsapp: whatsappInput?.value.trim() || '',

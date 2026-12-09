@@ -30,15 +30,18 @@ test.beforeAll(async () => {
     return next < 0 ? tail : tail.slice(0, next + 1);
   };
   const helpers = ['fileToDataUrl', 'readOrderPhotoFiles', 'initPatternLock'].map(helper).join('\n');
+  const operationHelpers = app.slice(app.indexOf('const pendingFormOperations'), app.indexOf('async function saveCajaManualMovement'));
   const form = html.slice(html.indexOf('<div id="quick-order-modal"'), html.indexOf('<div id="order-modal"'));
   server = http.createServer((req, res) => {
     if (req.url === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/quickOrder.css"><link rel="stylesheet" href="/dist/order-catalog.css"></head><body>${form}<script>
         const BASE_API_URL = '/api'; const ESTABLISHMENT_CONFIG = {autoPrintTicket:false};
+        const APP_STATE = { currentUser: { id: 1, negocio_id: 1 } };
         async function loadAllData() {} async function viewOrderDetails() {} async function printReceipt() {}
         const ORDER_PHOTO_ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
         ${helpers}
+        ${operationHelpers}
         </script><script src="/js/quickOrderExtras.js"></script><script src="/js/quickOrder.js"></script><script defer src="/dist/order-catalog.js"></script></body></html>`);
     }
     const file = path.resolve(root, '.' + decodeURIComponent(req.url.split('?')[0]));
@@ -65,10 +68,13 @@ test.beforeEach(async ({ page }) => {
 });
 
 async function select(page, field, text) {
-  await page.locator(`#smart-${field}`).fill(text);
+  const input = page.locator(`#smart-${field}`);
+  await input.click();
+  await input.fill(text);
+  await input.click();
   await page.locator('.smart-catalog-field').filter({ has: page.locator(`#smart-${field}`) })
     .locator('.ant-select-dropdown .ant-select-item-option').filter({ hasText: text }).first().click();
-  await page.locator(`#smart-${field}`).press('Tab');
+  await input.press('Tab');
 }
 
 test('cascading searchable selectors, multiple tags and exact order payload', async ({ page }) => {
@@ -91,7 +97,7 @@ test('cascading searchable selectors, multiple tags and exact order payload', as
   await select(page, 'reparaciones', 'Cambio centro de carga');
   await page.locator('#quick-cost').fill('2400');
   await page.locator('#quick-advance').fill('500');
-  await page.getByRole('button', { name: 'Crear orden', exact: true }).click();
+  await page.getByRole('button', { name: 'Registrar orden', exact: true }).click();
   await expect(page.getByText('Orden AFB-2026-10043 creada correctamente.')).toBeVisible();
   expect(posted.fallas).toEqual(['Pantalla rota', 'No carga']);
   expect(posted.reparaciones).toEqual(['Cambio de pantalla', 'Cambio centro de carga']);
