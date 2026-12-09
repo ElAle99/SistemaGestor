@@ -208,11 +208,11 @@ test('blank optional access never blocks creation and ignores inactive secrets',
     await h.createQuickOrder(valid({ lock_type }), 7);
     const params = h.calls.find(c => c.sql.includes('INSERT INTO ordenes_servicio')).params;
     assert.equal(params[14], 'Ninguno');
-    assert.deepEqual(Array.from(params.slice(15)), [null, null, null]);
+    assert.deepEqual(Array.from(params.slice(15, 18)), [null, null, null]);
   }
   const h = harness();
   await h.createQuickOrder(valid({ lock_type: 'Ninguno', lock_pin: '0012', lock_pass: 'secret', lock_pattern: '1-2-5-8' }), 7);
-  assert.deepEqual(Array.from(h.calls.find(c => c.sql.includes('INSERT INTO ordenes_servicio')).params.slice(15)), [null, null, null]);
+  assert.deepEqual(Array.from(h.calls.find(c => c.sql.includes('INSERT INTO ordenes_servicio')).params.slice(15, 18)), [null, null, null]);
 });
 
 test('photos reuse evidence helper with transaction, history, actor and private visibility', async () => {

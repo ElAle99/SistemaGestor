@@ -186,7 +186,10 @@ async function getCajaConDetalle(cajaId, db = pool) {
   );
   const caja = formatCaja(cajaResult.rows[0]);
   if (!caja) return null;
-  const movimientos = await getMovimientos(caja.id, db);
+  return formatCajaDetalle(caja, await getMovimientos(caja.id, db));
+}
+
+function formatCajaDetalle(caja, movimientos) {
   const resumen = buildSummary(caja, movimientos);
   const diferencia = caja.monto_contado === null ? null : roundMoney(caja.monto_contado - resumen.total_esperado);
   return {
@@ -212,8 +215,8 @@ async function openCaja({ usuario_id, monto_inicial }) {
     await client.query('BEGIN');
     const active = await getActiveCaja(client, { lock: true });
     if (active) {
+      const detalle = formatCajaDetalle(formatCaja(active), await getMovimientos(active.id, client));
       await client.query('COMMIT');
-      const detalle = await getCajaConDetalle(active.id);
       return { alreadyOpen: true, caja: detalle };
     }
 
@@ -230,8 +233,9 @@ async function openCaja({ usuario_id, monto_inicial }) {
        VALUES ($1, $2, 'apertura', 'efectivo', $3, $4, 'caja', $1)`,
       [caja.id, usuario_id, amount, 'Fondo inicial de apertura de caja']
     );
+    const detalle = await getCajaConDetalle(caja.id, client);
     await client.query('COMMIT');
-    return { alreadyOpen: false, caja: await getCajaConDetalle(caja.id) };
+    return { alreadyOpen: false, caja: detalle };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -258,13 +262,22 @@ async function registerMovimiento(data = {}, options = {}) {
   const amount = assertPositiveAmount(data.monto);
   const method = normalizePaymentMethod(data.metodo_pago);
   const type = normalizeMovementType(data.tipo_movimiento);
-  const active = await getActiveCaja(db, { lock: Boolean(options.lock) });
+  const active = options.electronicOnly ? null : await getActiveCaja(db, { lock: Boolean(options.lock) });
 
   if (!active) {
     if (method === CASH_METHOD) {
       const err = new Error('No hay caja abierta. Abre caja antes de registrar movimientos en efectivo.');
       err.statusCode = 400;
       throw err;
+    }
+    if (options.electronicOrderPayment && data.referencia_tipo === 'orden' && ['anticipo', 'devolucion'].includes(type)) {
+      const { rows } = await db.query(
+        `INSERT INTO caja_pagos_electronicos
+          (usuario_id, referencia_id, tipo_movimiento, metodo_pago, monto, descripcion)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [data.usuario_id, data.referencia_id, type, method, amount, data.descripcion]
+      );
+      return formatMovimiento(rows[0]);
     }
     return null;
   }
@@ -295,7 +308,18 @@ async function registerMovimiento(data = {}, options = {}) {
   return formatMovimiento(result.rows[0]);
 }
 
-async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, descripcion }) {
+async function getElectronicOrderPayments({ all = false } = {}) {
+  const { rows } = await pool.query(
+    `SELECT p.*, u.nombre AS usuario_nombre FROM caja_pagos_electronicos p
+     LEFT JOIN usuarios u ON u.id = p.usuario_id AND u.negocio_id = p.negocio_id
+     WHERE p.negocio_id = app_tenant_id()
+     ORDER BY p.created_at DESC, p.id DESC LIMIT $1`,
+    [all ? null : 20]
+  );
+  return rows.map(formatMovimiento);
+}
+
+async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, descripcion }, { compact = false } = {}) {
   const type = normalizeMovementType(tipo_movimiento);
   if (!['entrada_manual', 'salida_manual'].includes(type)) {
     const err = new Error('Tipo de movimiento manual invalido.');
@@ -305,7 +329,7 @@ async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, de
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await registerMovimiento({
+    const movimiento = await registerMovimiento({
       usuario_id,
       tipo_movimiento: type,
       metodo_pago: CASH_METHOD,
@@ -314,8 +338,21 @@ async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, de
       referencia_tipo: 'manual'
     }, { client, lock: true });
     const active = await getActiveCaja(client);
+    let result;
+    if (compact) {
+      const { rows } = await client.query(
+        `SELECT tipo_movimiento, metodo_pago, SUM(monto) AS monto, COUNT(*) AS count
+         FROM caja_movimientos WHERE negocio_id = app_tenant_id() AND caja_id = $1
+         GROUP BY tipo_movimiento, metodo_pago`,
+        [active.id]
+      );
+      const { movimientos, ...detail } = formatCajaDetalle(formatCaja(active), rows);
+      result = { ...detail, movementCount: rows.reduce((sum, row) => sum + Number(row.count), 0),
+        movimiento: { ...movimiento, usuario_nombre: active.usuario_id === usuario_id
+        ? active.usuario_nombre : null } };
+    }
     await client.query('COMMIT');
-    return getCajaConDetalle(active.id);
+    return compact ? result : getCajaConDetalle(active.id);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -339,7 +376,7 @@ async function closeCaja({ usuario_id, monto_contado, observaciones }) {
     const resumen = buildSummary(active, movimientos);
     const diferencia = roundMoney(counted - resumen.total_esperado);
 
-    await client.query(
+    const { rows: [closed] } = await client.query(
       `UPDATE cajas
        SET fecha_cierre = CURRENT_TIMESTAMP,
            total_esperado = $1,
@@ -348,12 +385,12 @@ async function closeCaja({ usuario_id, monto_contado, observaciones }) {
            estado = 'cerrada',
            observaciones = $4,
            updated_at = CURRENT_TIMESTAMP
-       WHERE negocio_id=app_tenant_id() AND id = $5`,
+       WHERE negocio_id=app_tenant_id() AND id = $5 RETURNING *`,
       [resumen.total_esperado, counted, diferencia, observaciones || null, active.id]
     );
     await client.query('COMMIT');
 
-    const detalle = await getCajaConDetalle(active.id);
+    const detalle = formatCajaDetalle(formatCaja({ ...closed, usuario_nombre: active.usuario_nombre }), movimientos);
     return {
       ...detalle,
       cerrado_por_usuario_id: usuario_id || null,
@@ -367,18 +404,38 @@ async function closeCaja({ usuario_id, monto_contado, observaciones }) {
   }
 }
 
-async function getHistorial() {
+async function getHistorial({ includeMovements = false, page = null } = {}) {
+  const pageSize = 20;
+  const paged = page !== null;
+  const pageQuery = paged ? `WITH selected AS MATERIALIZED (
+    SELECT * FROM cajas WHERE negocio_id = app_tenant_id()
+    ORDER BY COALESCE(fecha_cierre, fecha_apertura) DESC, id DESC
+    LIMIT $2 OFFSET $3
+  )` : '';
   const result = await pool.query(
-    `SELECT c.*, u.nombre as usuario_nombre
-     FROM cajas c
-     LEFT JOIN usuarios u ON u.id = c.usuario_id
-     ORDER BY COALESCE(c.fecha_cierre, c.fecha_apertura) DESC, c.id DESC`
+    `${pageQuery}
+     SELECT c.*, u.nombre as usuario_nombre,
+       COALESCE(m.movimientos, '[]'::json) AS movimientos
+     FROM ${paged ? 'selected' : 'cajas'} c
+     LEFT JOIN usuarios u ON u.id = c.usuario_id AND u.negocio_id = c.negocio_id
+     LEFT JOIN ${paged ? 'LATERAL' : ''} (
+       SELECT ${paged ? '' : 'cm.caja_id,'} json_agg(
+         CASE WHEN $1 THEN to_jsonb(cm) || jsonb_build_object('usuario_nombre', mu.nombre)
+         ELSE jsonb_build_object('tipo_movimiento', cm.tipo_movimiento, 'metodo_pago', cm.metodo_pago, 'monto', cm.monto)
+         END ORDER BY cm.created_at, cm.id
+       ) AS movimientos
+       FROM caja_movimientos cm
+       LEFT JOIN usuarios mu ON mu.id = cm.usuario_id AND mu.negocio_id = cm.negocio_id
+       WHERE cm.negocio_id = app_tenant_id() ${paged ? 'AND cm.caja_id = c.id' : 'GROUP BY cm.caja_id'}
+     ) m ON ${paged ? 'true' : 'm.caja_id = c.id'}
+     WHERE c.negocio_id = app_tenant_id()
+     ORDER BY COALESCE(c.fecha_cierre, c.fecha_apertura) DESC, c.id DESC`,
+    paged ? [includeMovements, pageSize + 1, (page - 1) * pageSize] : [includeMovements]
   );
 
-  const historial = [];
-  for (const row of result.rows) {
-    const detalle = await getCajaConDetalle(row.id);
-    historial.push({
+  const rows = (paged ? result.rows.slice(0, pageSize) : result.rows).map(({ movimientos, ...row }) => {
+    const detalle = formatCajaDetalle(formatCaja(row), movimientos.map(formatMovimiento));
+    return {
       id: detalle.id,
       usuario_id: detalle.usuario_id,
       usuario_nombre: detalle.usuario_nombre,
@@ -391,10 +448,11 @@ async function getHistorial() {
       monto_contado: detalle.monto_contado,
       diferencia: detalle.diferencia,
       estado: detalle.estado,
-      resultado: detalle.resultado
-    });
-  }
-  return historial;
+      resultado: detalle.resultado,
+      ...(includeMovements ? { resumen: detalle.resumen, movimientos: detalle.movimientos } : {})
+    };
+  });
+  return paged ? { rows, page, hasMore: result.rows.length > pageSize } : rows;
 }
 
 module.exports = {
@@ -402,6 +460,7 @@ module.exports = {
   normalizeMovementType,
   ensurePaymentAllowed,
   registerMovimiento,
+  getElectronicOrderPayments,
   registerManualMovimiento,
   openCaja,
   closeCaja,

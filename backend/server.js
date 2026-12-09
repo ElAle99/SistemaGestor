@@ -64,7 +64,7 @@ const configuredOrigins = new Set([
 ]);
 const devOrigins = new Set(localOrigins);
 const corsMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
-const corsAllowedHeaders = ['Content-Type', 'Authorization'];
+const corsAllowedHeaders = ['Content-Type', 'Authorization', 'Idempotency-Key'];
 const corsCredentials = String(process.env.CORS_CREDENTIALS || '').toLowerCase() === 'true';
 
 function getRequestHostOrigin(req) {
