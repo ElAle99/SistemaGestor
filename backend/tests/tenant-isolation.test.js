@@ -169,7 +169,9 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
           financialOrders.changeAdditionalRepair(order.id, order.reparaciones_adicionales[0].id, payload, user.id));
       };
       await assert.rejects(cancellation(detail), /ajuste autorizado/);
-      await cancellation(await financialOrders.getOrdenById(unpaid.id));
+      const beforeCancellation = await financialOrders.getOrdenById(unpaid.id);
+      await cancellation(beforeCancellation);
+      await assert.rejects(cancellation(beforeCancellation), error => error.statusCode === 409);
       const changed = await financialOrders.getOrdenById(unpaid.id);
       assert.equal(changed.costo_estimado,1050);
       assert.equal(changed.reparaciones_adicionales.length,1);

@@ -569,7 +569,7 @@ function formatOrderResponse(row, historial = [], evidencias = [], refacciones =
     // Estatus
     status: row.estado || row.estado_actual,
     estado_pago: row.estado_pago || 'Pendiente',
-    repair_version: String(row.fecha_actualizacion ?? row.fecha_creacion ?? ''),
+    repair_version: row.repair_revision || '',
     fecha_entrega_real: row.fecha_entrega_real || null,
     pagado_en: row.pagado_en || null,
     tecnicoAsignado: row.tecnico_nombre || null,
@@ -750,7 +750,7 @@ async function updateCustomerFields(id, data) {
 
 async function getAllOrdenes() {
   const orders = await pool.query(`
-    SELECT o.*, 
+    SELECT o.*, COALESCE(o.fecha_actualizacion, o.fecha_creacion)::text AS repair_revision,
            c.nombre as clientName, c.apellido_paterno, c.apellido_materno, c.telefono_principal as clientPhone, c.telefono_alternativo_1, c.telefono_alternativo_2, c.telefono_alternativo_3, c.correo, c.direccion, c.contacto_preferido, c.notas as clientRemarks,
            u.nombre as tecnico_nombre
     FROM ordenes_servicio o
@@ -809,7 +809,7 @@ async function getAllOrdenes() {
 
 async function getOrdenById(id) {
   const order = await pool.query(`
-    SELECT o.*, 
+    SELECT o.*, COALESCE(o.fecha_actualizacion, o.fecha_creacion)::text AS repair_revision,
            c.nombre as clientName, c.apellido_paterno, c.apellido_materno, c.telefono_principal as clientPhone, c.telefono_alternativo_1, c.telefono_alternativo_2, c.telefono_alternativo_3, c.correo, c.direccion, c.contacto_preferido, c.notas as clientRemarks
     FROM ordenes_servicio o
     JOIN clientes c ON o.cliente_id = c.id
@@ -865,7 +865,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
   try {
     await client.query('BEGIN');
     const orderResult = await client.query(
-      `SELECT id, folio, estado, estado_pago, costo_estimado, costo_real, fecha_actualizacion, fecha_creacion
+      `SELECT id, folio, estado, estado_pago, costo_estimado, costo_real, COALESCE(fecha_actualizacion, fecha_creacion)::text AS repair_revision
        FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE`,
       [ordenId]
     );
@@ -875,7 +875,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
       throw error;
     }
     const order = orderResult.rows[0];
-    if (data.version !== undefined && String(order.fecha_actualizacion ?? order.fecha_creacion ?? '') !== data.version) {
+    if (data.version !== undefined && (order.repair_revision || '') !== data.version) {
       throw Object.assign(new Error('La orden cambió. Vuelve a abrirla antes de añadir la reparación.'), { statusCode: 409 });
     }
     if (order.estado_pago === 'Pagado' || ['Entregado', 'Cancelado'].includes(order.estado)) {
@@ -957,7 +957,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
 async function getOrdenByFolio(folio) {
   const normalizedFolio = normalizeFolioLookup(folio);
   const order = await pool.query(`
-    SELECT o.*, 
+    SELECT o.*, COALESCE(o.fecha_actualizacion, o.fecha_creacion)::text AS repair_revision,
            c.nombre as clientName, c.apellido_paterno, c.apellido_materno, c.telefono_principal as clientPhone, c.telefono_alternativo_1, c.telefono_alternativo_2, c.telefono_alternativo_3, c.correo, c.direccion, c.contacto_preferido, c.notas as clientRemarks,
            u.nombre as tecnico_nombre
     FROM ordenes_servicio o
@@ -1031,10 +1031,10 @@ async function changeAdditionalRepair(orderId, lineId, data, actor) {
   if (![orderId, lineId].every(id => Number.isSafeInteger(id) && id > 0)) throw invalid('Reparación inválida.');
   if (!['edit', 'cancel', 'cancel-refund', 'status'].includes(data.action)) throw invalid('Acción inválida.');
   const { rows: [order] } = await pool.query(
-    'SELECT * FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE', [orderId]
+    'SELECT *, COALESCE(fecha_actualizacion, fecha_creacion)::text AS repair_revision FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE', [orderId]
   );
   if (!order) throw invalid('Orden no encontrada.', 404);
-  if (String(order.fecha_actualizacion ?? order.fecha_creacion ?? '') !== data.version) {
+  if ((order.repair_revision || '') !== data.version) {
     throw invalid('La orden cambió. Vuelve a abrirla antes de modificar la reparación.', 409);
   }
   if (['Entregado', 'Cancelado', 'Cerrado'].includes(order.estado)) throw invalid('La orden requiere un procedimiento de reapertura autorizado.');
