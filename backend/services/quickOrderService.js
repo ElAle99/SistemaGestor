@@ -79,6 +79,9 @@ function validateQuickOrder(data) {
     }
     order[key] = Number(value);
   }
+  const method = String(data.metodo_pago_anticipo ?? data.advancePaymentMethod ?? 'Efectivo').toLowerCase();
+  if (!['efectivo', 'transferencia', 'tarjeta'].includes(method)) throw invalid('Método de pago inválido.');
+  order.paymentMethod = method;
   if (order.anticipo > 0 && order.costo_estimado === null) throw invalid('Define el costo antes de recibir un anticipo.');
   if (order.anticipo > order.costo_estimado) throw invalid('El anticipo no puede ser mayor al costo.');
   order.clientId = data.clientId == null || data.clientId === '' ? null : Number(data.clientId);
@@ -98,7 +101,7 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     }
     // Serialize folio allocation and duplicate checks across quick receptions.
     await db.query('LOCK TABLE ordenes_servicio IN SHARE ROW EXCLUSIVE MODE');
-    if (order.anticipo > 0) await cajaService.ensurePaymentAllowed({ metodo_pago: 'Efectivo', monto: order.anticipo }, db);
+    if (order.anticipo > 0) await cajaService.ensurePaymentAllowed({ metodo_pago: order.paymentMethod, monto: order.anticipo }, db);
 
     const selectedId = customerIdentity.selectedId(data);
     const cliente = selectedId ? await customerIdentity.requireClient(db, selectedId) : (
@@ -109,15 +112,18 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     const year = new Date().getFullYear();
     const allocated = await db.query('SELECT allocate_order_folio($1) AS folio', [year]);
     const folio = allocated.rows[0].folio;
+    const paidCents = Math.round(order.anticipo * 100);
+    const totalCents = Math.round(order.costo_estimado * 100);
+    const paymentStatus = paidCents > 0 && paidCents === totalCents ? 'Pagado' : 'Pendiente';
     const result = await db.query(`INSERT INTO ordenes_servicio
       (folio, cliente_id, usuario_creador_id, tipo_equipo, marca, modelo, color, falla_reportada,
        servicio_solicitado, costo_estimado, costo_real, mano_obra, anticipo, estado, pendiente_presupuesto, status_reason,
-       lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18) RETURNING *`,
+       lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron, estado_pago)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18,$19) RETURNING *`,
     [folio, cliente.id, usuarioId, order.deviceType, order.brand, order.model, order.color,
       order.falla_reportada, order.servicio_solicitado, order.costo_estimado, base === null ? order.costo_estimado || 0 : base/100,
       order.anticipo, order.costo_estimado === null, order.costo_estimado === null ? 'Pendiente de presupuesto' : null,
-      order.lock_type, order.lock_pin, order.lock_pass, order.lock_pattern]);
+      order.lock_type, order.lock_pin, order.lock_pass, order.lock_pattern, paymentStatus]);
     const created = result.rows[0];
     await customerIdentity.saveContacts(db, created.id, data);
     if(lines?.length) await repairLines.insert(db,created.id,usuarioId,lines);
@@ -134,13 +140,13 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
       }, db);
     }
     if (order.anticipo > 0) await cajaService.registerMovimiento({
-      usuario_id: usuarioId, tipo_movimiento: 'anticipo', metodo_pago: 'Efectivo', monto: order.anticipo,
+      usuario_id: usuarioId, tipo_movimiento: 'anticipo', metodo_pago: order.paymentMethod, monto: order.anticipo,
       descripcion: `Anticipo de orden ${folio}`, referencia_tipo: 'orden', referencia_id: created.id
     }, { client: db, lock: true });
     await db.query(`INSERT INTO auditoria_ordenes (orden_id, usuario_id, accion, detalle)
       VALUES ($1, $2, 'crear', $3::jsonb)`, [created.id, usuarioId, JSON.stringify({ folio, origen: 'recepcion_rapida', anticipo: order.anticipo, costo: order.costo_estimado })]);
     await db.query('COMMIT');
-    return { id: created.id, negocio_id: created.negocio_id, folio, status: 'Recibido' };
+    return { id: created.id, negocio_id: created.negocio_id, folio, status: 'Recibido', estado_pago: paymentStatus };
   } catch (error) {
     await db.query('ROLLBACK');
     throw error;

@@ -8,12 +8,17 @@ const { withSystemContext } = require('../config/tenantContext');
 
 const router = express.Router();
 
+function createOnce(req, action, perform) {
+  const key = req.get('Idempotency-Key');
+  return key ? require('../services/operationReceipts').runOnce(req.user, key, action, req.body, perform) : perform();
+}
+
 router.post('/rapida', authMiddleware, async (req, res) => {
   try {
     if (Object.hasOwn(req.body,'partidas_reparacion') && !['Administrador','Recepcionista'].includes(req.user.rol)) {
       return res.status(403).json({error:'No puedes registrar partidas.'});
     }
-    res.status(201).json(await createQuickOrder(req.body, req.user.id, scopeForUser(req.user)));
+    res.status(201).json(await createOnce(req, 'orden.rapida', () => createQuickOrder(req.body, req.user.id, scopeForUser(req.user))));
   } catch (error) {
     console.error(error);
     res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'No se pudo crear la orden.' });
@@ -81,7 +86,7 @@ router.post('/', authMiddleware, async (req, res) => {
       return res.status(403).json({error:'No puedes registrar partidas.'});
     }
     req.body.usuario_creador_id = req.user.id;
-    const orden = await ordenService.createOrden(req.body);
+    const orden = await createOnce(req, 'orden.crear', () => ordenService.createOrden(req.body));
     res.status(201).json(orden);
   } catch (error) {
     console.error(error);
@@ -113,17 +118,36 @@ router.put('/:id', authMiddleware, async (req, res) => {
 
 router.post('/:id/reparaciones-adicionales', authMiddleware, async (req, res) => {
   try {
-    const repair = await ordenService.addReparacionAdicional(
+    if (req.get('Idempotency-Key') && !['Administrador', 'Recepcionista'].includes(req.user.rol)) {
+      return res.status(403).json({ error: 'No tienes permiso para añadir reparaciones.' });
+    }
+    const repair = await createOnce(req, `orden.reparacion.agregar:${req.params.id}`, () => ordenService.addReparacionAdicional(
       parseInt(req.params.id, 10),
       req.body,
       req.user.id
-    );
+    ));
     res.status(201).json(repair);
   } catch (error) {
     console.error(error);
     res.status(error.statusCode || 500).json({
       error: error.statusCode ? error.message : 'Error al agregar la reparación.'
     });
+  }
+});
+
+router.post('/:id/reparaciones-adicionales/:lineId/cambio', authMiddleware, async (req, res) => {
+  const roles = req.body?.action === 'cancel-refund' ? ['Administrador'] : req.body?.action === 'status'
+    ? ['Administrador', 'Recepcionista', 'Técnico']
+    : ['Administrador', 'Recepcionista'];
+  if (!roles.includes(req.user.rol)) return res.status(403).json({ error: 'No tienes permiso para cambiar esta reparación.' });
+  if (!req.get('Idempotency-Key')) return res.status(400).json({ error: 'Falta el identificador de operación.' });
+  try {
+    const orderId = Number(req.params.id), lineId = Number(req.params.lineId);
+    const result = await createOnce(req, `orden.reparacion:${orderId}:${lineId}`, () =>
+      ordenService.changeAdditionalRepair(orderId, lineId, req.body, req.user.id));
+    res.json(result);
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'No se pudo modificar la reparación.' });
   }
 });
 

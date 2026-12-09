@@ -140,6 +140,7 @@ router.put('/negocio', authMiddleware, adminOnly, async (req, res) => {
   if (!req.user.negocio_id) return res.status(403).json({ error: 'Negocio no asociado' });
   try {
     const {
+      zona_horaria,
       nombre,
       direccion,
       telefono,
@@ -152,6 +153,11 @@ router.put('/negocio', authMiddleware, adminOnly, async (req, res) => {
       papel_ticket,
       auto_imprimir_ticket
     } = req.body;
+    if (zona_horaria !== undefined && zona_horaria !== '') {
+      if (typeof zona_horaria !== 'string' || zona_horaria.length > 100) return res.status(400).json({ error: 'Zona horaria inválida.' });
+      try { new Intl.DateTimeFormat('es-MX', { timeZone: zona_horaria }); }
+      catch { return res.status(400).json({ error: 'Zona horaria inválida.' }); }
+    }
     const currentResult = await pool.query(
       'SELECT impresora_ticket, papel_ticket, auto_imprimir_ticket FROM configuracion WHERE negocio_id = $1', [req.user.negocio_id]
     );
@@ -202,6 +208,9 @@ router.put('/negocio', authMiddleware, adminOnly, async (req, res) => {
         req.user.negocio_id
       ]
     );
+    if (zona_horaria !== undefined) {
+      await pool.query('UPDATE configuracion SET zona_horaria = $1 WHERE negocio_id = $2', [zona_horaria || null, req.user.negocio_id]);
+    }
     res.json({ message: 'Configuración actualizada' });
   } catch (error) {
     res.status(500).json({ error: 'Error al actualizar configuracion' });

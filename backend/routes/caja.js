@@ -10,6 +10,18 @@ function sendCajaError(res, error) {
   });
 }
 
+function registerManualRequest(req, tipo_movimiento, description) {
+  const payload = {
+    usuario_id: req.user.id,
+    tipo_movimiento,
+    monto: req.body.monto,
+    descripcion: req.body.descripcion || req.body.motivo || description
+  };
+  const key = req.get('Idempotency-Key');
+  const perform = () => cajaService.registerManualMovimiento(payload, { compact: Boolean(key) });
+  return key ? require('../services/operationReceipts').runOnce(req.user, key, 'caja.manual', payload, perform) : perform();
+}
+
 router.get('/activa', authMiddleware, async (req, res) => {
   try {
     const caja = await cajaService.getCajaActiva();
@@ -56,12 +68,7 @@ router.post('/movimientos', authMiddleware, async (req, res) => {
 
 router.post('/entrada', authMiddleware, async (req, res) => {
   try {
-    const caja = await cajaService.registerManualMovimiento({
-      usuario_id: req.user.id,
-      tipo_movimiento: 'entrada_manual',
-      monto: req.body.monto,
-      descripcion: req.body.descripcion || req.body.motivo || 'Entrada manual de efectivo'
-    });
+    const caja = await registerManualRequest(req, 'entrada_manual', 'Entrada manual de efectivo');
     res.status(201).json(caja);
   } catch (error) {
     sendCajaError(res, error);
@@ -70,12 +77,7 @@ router.post('/entrada', authMiddleware, async (req, res) => {
 
 router.post('/salida', authMiddleware, async (req, res) => {
   try {
-    const caja = await cajaService.registerManualMovimiento({
-      usuario_id: req.user.id,
-      tipo_movimiento: 'salida_manual',
-      monto: req.body.monto,
-      descripcion: req.body.descripcion || req.body.motivo || 'Salida manual de efectivo'
-    });
+    const caja = await registerManualRequest(req, 'salida_manual', 'Salida manual de efectivo');
     res.status(201).json(caja);
   } catch (error) {
     sendCajaError(res, error);
@@ -97,7 +99,11 @@ router.post('/cerrar', authMiddleware, async (req, res) => {
 
 router.get('/historial', authMiddleware, async (req, res) => {
   try {
-    const historial = await cajaService.getHistorial();
+    const page = req.query.page === undefined ? null : Number(req.query.page);
+    if (page !== null && (!Number.isSafeInteger(page) || page < 1 || page > 10000)) {
+      return res.status(400).json({ error: 'Página de historial inválida.' });
+    }
+    const historial = await cajaService.getHistorial({ includeMovements: req.query.movimientos === '1', page });
     res.json(historial);
   } catch (error) {
     sendCajaError(res, error);

@@ -186,7 +186,10 @@ async function getCajaConDetalle(cajaId, db = pool) {
   );
   const caja = formatCaja(cajaResult.rows[0]);
   if (!caja) return null;
-  const movimientos = await getMovimientos(caja.id, db);
+  return formatCajaDetalle(caja, await getMovimientos(caja.id, db));
+}
+
+function formatCajaDetalle(caja, movimientos) {
   const resumen = buildSummary(caja, movimientos);
   const diferencia = caja.monto_contado === null ? null : roundMoney(caja.monto_contado - resumen.total_esperado);
   return {
@@ -295,7 +298,7 @@ async function registerMovimiento(data = {}, options = {}) {
   return formatMovimiento(result.rows[0]);
 }
 
-async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, descripcion }) {
+async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, descripcion }, { compact = false } = {}) {
   const type = normalizeMovementType(tipo_movimiento);
   if (!['entrada_manual', 'salida_manual'].includes(type)) {
     const err = new Error('Tipo de movimiento manual invalido.');
@@ -305,7 +308,7 @@ async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, de
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await registerMovimiento({
+    const movimiento = await registerMovimiento({
       usuario_id,
       tipo_movimiento: type,
       metodo_pago: CASH_METHOD,
@@ -314,8 +317,21 @@ async function registerManualMovimiento({ usuario_id, tipo_movimiento, monto, de
       referencia_tipo: 'manual'
     }, { client, lock: true });
     const active = await getActiveCaja(client);
+    let result;
+    if (compact) {
+      const { rows } = await client.query(
+        `SELECT tipo_movimiento, metodo_pago, SUM(monto) AS monto, COUNT(*) AS count
+         FROM caja_movimientos WHERE negocio_id = app_tenant_id() AND caja_id = $1
+         GROUP BY tipo_movimiento, metodo_pago`,
+        [active.id]
+      );
+      const { movimientos, ...detail } = formatCajaDetalle(formatCaja(active), rows);
+      result = { ...detail, movementCount: rows.reduce((sum, row) => sum + Number(row.count), 0),
+        movimiento: { ...movimiento, usuario_nombre: active.usuario_id === usuario_id
+        ? active.usuario_nombre : null } };
+    }
     await client.query('COMMIT');
-    return getCajaConDetalle(active.id);
+    return compact ? result : getCajaConDetalle(active.id);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -367,18 +383,38 @@ async function closeCaja({ usuario_id, monto_contado, observaciones }) {
   }
 }
 
-async function getHistorial() {
+async function getHistorial({ includeMovements = false, page = null } = {}) {
+  const pageSize = 20;
+  const paged = page !== null;
+  const pageQuery = paged ? `WITH selected AS MATERIALIZED (
+    SELECT * FROM cajas WHERE negocio_id = app_tenant_id()
+    ORDER BY COALESCE(fecha_cierre, fecha_apertura) DESC, id DESC
+    LIMIT $2 OFFSET $3
+  )` : '';
   const result = await pool.query(
-    `SELECT c.*, u.nombre as usuario_nombre
-     FROM cajas c
-     LEFT JOIN usuarios u ON u.id = c.usuario_id
-     ORDER BY COALESCE(c.fecha_cierre, c.fecha_apertura) DESC, c.id DESC`
+    `${pageQuery}
+     SELECT c.*, u.nombre as usuario_nombre,
+       COALESCE(m.movimientos, '[]'::json) AS movimientos
+     FROM ${paged ? 'selected' : 'cajas'} c
+     LEFT JOIN usuarios u ON u.id = c.usuario_id AND u.negocio_id = c.negocio_id
+     LEFT JOIN ${paged ? 'LATERAL' : ''} (
+       SELECT ${paged ? '' : 'cm.caja_id,'} json_agg(
+         CASE WHEN $1 THEN to_jsonb(cm) || jsonb_build_object('usuario_nombre', mu.nombre)
+         ELSE jsonb_build_object('tipo_movimiento', cm.tipo_movimiento, 'metodo_pago', cm.metodo_pago, 'monto', cm.monto)
+         END ORDER BY cm.created_at, cm.id
+       ) AS movimientos
+       FROM caja_movimientos cm
+       LEFT JOIN usuarios mu ON mu.id = cm.usuario_id AND mu.negocio_id = cm.negocio_id
+       WHERE cm.negocio_id = app_tenant_id() ${paged ? 'AND cm.caja_id = c.id' : 'GROUP BY cm.caja_id'}
+     ) m ON ${paged ? 'true' : 'm.caja_id = c.id'}
+     WHERE c.negocio_id = app_tenant_id()
+     ORDER BY COALESCE(c.fecha_cierre, c.fecha_apertura) DESC, c.id DESC`,
+    paged ? [includeMovements, pageSize + 1, (page - 1) * pageSize] : [includeMovements]
   );
 
-  const historial = [];
-  for (const row of result.rows) {
-    const detalle = await getCajaConDetalle(row.id);
-    historial.push({
+  const rows = (paged ? result.rows.slice(0, pageSize) : result.rows).map(({ movimientos, ...row }) => {
+    const detalle = formatCajaDetalle(formatCaja(row), movimientos.map(formatMovimiento));
+    return {
       id: detalle.id,
       usuario_id: detalle.usuario_id,
       usuario_nombre: detalle.usuario_nombre,
@@ -391,10 +427,11 @@ async function getHistorial() {
       monto_contado: detalle.monto_contado,
       diferencia: detalle.diferencia,
       estado: detalle.estado,
-      resultado: detalle.resultado
-    });
-  }
-  return historial;
+      resultado: detalle.resultado,
+      ...(includeMovements ? { resumen: detalle.resumen, movimientos: detalle.movimientos } : {})
+    };
+  });
+  return paged ? { rows, page, hasMore: result.rows.length > pageSize } : rows;
 }
 
 module.exports = {

@@ -24,6 +24,8 @@ function testPool(db) {
 }
 function load(file, dependencies) {
   const module={exports:{}};
+  dependencies = { './customerIdentity': require('../services/customerIdentity'),
+    './repairLines': require('../services/repairLines'), ...dependencies };
   vm.runInNewContext(read(file),{module,console,__dirname:path.join(__dirname,'../routes'),process:{env:{JWT_SECRET:'test'}}, require:name=>Object.hasOwn(dependencies,name)?dependencies[name]:name==='./fileSession'?require('../middleware/fileSession'):require(name)});
   return module.exports;
 }
@@ -51,6 +53,9 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
     await db.exec(read('db/migrations/20261014_rls_hardening.sql'));
     await db.exec(read('db/migrations/20261014_file_references.sql'));
     await db.exec(read('db/migrations/20261014_financial_references.sql'));
+    for (const file of ['operation-receipts.sql','repair-line-audit.sql','order-contacts.sql']) {
+      await db.exec(read('db/' + file));
+    }
     await db.exec(`INSERT INTO negocios(id,nombre) VALUES(2,'Negocio B');
       INSERT INTO usuarios(id,negocio_id,username,password,rol,nombre,session_version) VALUES(2,2,'admin_b','test','Administrador','Admin B',1);
       INSERT INTO clientes(id,negocio_id,nombre) VALUES(2,2,'Cliente B');
@@ -110,8 +115,13 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
     // Exercise the unchanged financial services against the real migrated schema/role.
     await db.exec("SELECT setval(pg_get_serial_sequence('clientes','id'),2); SELECT setval(pg_get_serial_sequence('ordenes_servicio','id'),2); SELECT setval(pg_get_serial_sequence('ventas','id'),2);");
     const cajaService=load('services/cajaService.js',{'../config/db':{pool}});
-    const financialOrders=load('services/ordenService.js',{'../config/db':{pool},'./cajaService':cajaService,'./garantiaService':{getGarantiaByOrderId:async()=>null}});
-    const quick=load('services/quickOrderService.js',{'../config/db':{pool},'./cajaService':cajaService});
+    const operations = load('services/operationReceipts.js', {'../config/db':{pool}});
+    const dependencies = {'../config/db':{pool}, './cajaService':cajaService,
+      './garantiaService':{getGarantiaByOrderId:async()=>null},
+      './repairLines':require('../services/repairLines'),
+      './customerIdentity':require('../services/customerIdentity')};
+    const financialOrders=load('services/ordenService.js',dependencies);
+    const quick=load('services/quickOrderService.js',dependencies);
     for(const actor of [1,2])await withTenant(actor,async()=>{
       const order=await quick.createQuickOrder({clientName:'Cliente nuevo '+actor,deviceType:'Celular',brand:'Marca',model:'Modelo',falla_reportada:'No carga',servicio_solicitado:'Reparar',costo_estimado:50,anticipo:0},actor,actor);
       assert.equal(Number(order.negocio_id),actor);
@@ -122,6 +132,67 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
       const sale=await financialOrders.createVenta({usuario_id:actor,metodo_pago:'Efectivo',efectivo_recibido:50,monto_recibido:50,items:[{tipo:'producto',producto_id:product,cantidad:1,precio_unitario:50}]});
       assert.equal(Number(sale.negocio_id),actor);assert.equal(sale.total,50);
       assert.equal((await pool.query('SELECT stock FROM inventario WHERE id=$1',[product])).rows[0].stock,4);
+    });
+    await withTenant(1, async () => {
+      const user = { id: 1, negocio_id: 1 };
+      const uuid = require('node:crypto').randomUUID;
+      const orderData = {
+        clientName: 'Cliente sintético', clientPhone: '9830000000', deviceType: 'Celular', brand: 'Marca', model: 'Modelo',
+        falla_reportada: 'Pantalla rota', servicio_solicitado: 'Pantalla', costo_estimado: 800,
+        noticePhone: '9830000001', deviceLinePhone: '9830000002',
+        partidas_reparacion: [{descripcion:'Batería',precio:350},{descripcion:'Centro de carga',precio:250}]
+      };
+      const unpaid = await quick.createQuickOrder(orderData, user.id, user.negocio_id);
+      const key = uuid();
+      const received = { ...orderData, clientName: 'Segundo cliente sintético', anticipo: 1400 };
+      const createPaid = () => operations.runOnce(user, key, 'order', received, () => quick.createQuickOrder(received, user.id, user.negocio_id));
+      const paid = await createPaid();
+      assert.equal((await createPaid()).id, paid.id);
+      assert.equal(paid.estado_pago, 'Pagado');
+      assert.equal(paid.status, 'Recibido');
+      await financialOrders.updateOrden(paid.id, { clientName: 'Cliente corregido', brand: 'Marca corregida', usuario_creador_id: user.id });
+      const detail = await financialOrders.getOrdenById(paid.id);
+      assert.equal(detail.costo_estimado, 1400);
+      assert.equal(detail.anticipo,1400);
+      assert.equal(detail.estado_pago,'Pagado');
+      assert.equal(detail.status,'Recibido');
+      assert.equal(detail.noticePhone, '9830000001');
+      assert.equal(detail.deviceLinePhone, '9830000002');
+      assert.equal(detail.reparaciones_adicionales.length, 2);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM caja_movimientos WHERE referencia_tipo='orden' AND referencia_id=$1",[paid.id])).rows[0].n,1);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM clientes WHERE telefono_principal=$1",[orderData.clientPhone])).rows[0].n,2);
+      await assert.rejects(financialOrders.payOrderBalance({ folio: paid.folio, metodo_pago: 'Efectivo', monto_recibido: 1400, usuario_id: 1 }), /saldo|pagad/i);
+      const cancellation = (order, refundCents) => {
+        const payload = { action: refundCents ? 'cancel-refund' : 'cancel', version: order.repair_version,
+          reason: 'Cancelado por el cliente', ...(refundCents ? { refundCents } : {}) };
+        return operations.runOnce(user, uuid(), 'cancel', payload, () =>
+          financialOrders.changeAdditionalRepair(order.id, order.reparaciones_adicionales[0].id, payload, user.id));
+      };
+      await assert.rejects(cancellation(detail), /ajuste autorizado/);
+      await cancellation(await financialOrders.getOrdenById(unpaid.id));
+      const changed = await financialOrders.getOrdenById(unpaid.id);
+      assert.equal(changed.costo_estimado,1050);
+      assert.equal(changed.reparaciones_adicionales.length,1);
+      assert.equal(changed.reparaciones_canceladas[0].cancelada_por,1);
+      await cancellation(detail, 35000);
+      const refunded = await financialOrders.getOrdenById(paid.id);
+      assert.equal(refunded.anticipo,1050);
+      assert.equal(refunded.costo_estimado,1050);
+      assert.equal(refunded.estado_pago,'Pagado');
+      assert.equal(refunded.status,'Recibido');
+      assert.deepEqual((await pool.query("SELECT tipo_movimiento,monto::text FROM caja_movimientos WHERE referencia_tipo='orden' AND referencia_id=$1 ORDER BY id",[paid.id])).rows,
+        [{tipo_movimiento:'anticipo',monto:'1400.00'},{tipo_movimiento:'devolucion',monto:'350.00'}]);
+      for (const tipo_movimiento of ['entrada_manual','salida_manual']) {
+        const nextKey = uuid();
+        const payload = { usuario_id: user.id, tipo_movimiento, monto: 25, descripcion: 'Movimiento sintético' };
+        const apply = () => operations.runOnce(user, nextKey, 'caja.manual', payload, () => cajaService.registerManualMovimiento(payload,{compact:true}));
+        const [first, retry] = await Promise.all([apply(), apply()]);
+        assert.equal(first.movimiento.id,retry.movimiento.id);
+        await assert.rejects(operations.runOnce(user,nextKey,'caja.manual',{...payload,monto:26},()=>assert.fail()),/otros datos/);
+      }
+      const box = await cajaService.getCajaActiva();
+      assert.equal(box.resumen.entradas_manuales,25);
+      assert.equal(box.resumen.salidas_manuales,25);
     });
     await db.exec('ALTER ROLE sistema_gestor_tenant BYPASSRLS');
     await assert.rejects(initTenancy(pool.administrative),/privilegios inseguros/);
