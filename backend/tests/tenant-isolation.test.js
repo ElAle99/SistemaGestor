@@ -53,7 +53,7 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
     await db.exec(read('db/migrations/20261014_rls_hardening.sql'));
     await db.exec(read('db/migrations/20261014_file_references.sql'));
     await db.exec(read('db/migrations/20261014_financial_references.sql'));
-    for (const file of ['operation-receipts.sql','repair-line-audit.sql','order-contacts.sql']) {
+    for (const file of ['operation-receipts.sql','repair-line-audit.sql','order-contacts.sql','cash-electronic-payments.sql']) {
       await db.exec(read('db/' + file));
     }
     await db.exec(`INSERT INTO negocios(id,nombre) VALUES(2,'Negocio B');
@@ -193,6 +193,23 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
       const box = await cajaService.getCajaActiva();
       assert.equal(box.resumen.entradas_manuales,25);
       assert.equal(box.resumen.salidas_manuales,25);
+      await cajaService.closeCaja({ usuario_id: user.id, monto_contado: box.total_esperado });
+      await assert.rejects(quick.createQuickOrder(received, user.id, user.negocio_id), /caja abierta/i);
+      for (const method of ['Transferencia','Tarjeta']) {
+        const electronic = await quick.createQuickOrder({ ...received, metodo_pago_anticipo: method }, user.id, user.negocio_id);
+        let entry = await financialOrders.getOrdenById(electronic.id);
+        assert.equal(entry.estado_pago,'Pagado');
+        assert.equal(entry.status,'Recibido');
+        assert.ok(entry.pagado_en);
+        await cancellation(entry, 35000);
+        entry = await financialOrders.getOrdenById(electronic.id);
+        assert.equal(entry.costo_estimado,1050);
+        assert.equal(entry.anticipo,1050);
+      }
+      const electronic = await cajaService.getElectronicOrderPayments();
+      assert.equal(electronic.filter(row => row.tipo_movimiento === 'anticipo').length,2);
+      assert.equal(electronic.filter(row => row.tipo_movimiento === 'devolucion').length,2);
+      assert.equal(await cajaService.getCajaActiva(),null);
     });
     await db.exec('ALTER ROLE sistema_gestor_tenant BYPASSRLS');
     await assert.rejects(initTenancy(pool.administrative),/privilegios inseguros/);

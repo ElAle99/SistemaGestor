@@ -118,8 +118,8 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     const result = await db.query(`INSERT INTO ordenes_servicio
       (folio, cliente_id, usuario_creador_id, tipo_equipo, marca, modelo, color, falla_reportada,
        servicio_solicitado, costo_estimado, costo_real, mano_obra, anticipo, estado, pendiente_presupuesto, status_reason,
-       lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron, estado_pago)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18,$19) RETURNING *`,
+       lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron, estado_pago, pagado_en)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18,$19::varchar,CASE WHEN $19::varchar = 'Pagado' THEN CURRENT_TIMESTAMP END) RETURNING *`,
     [folio, cliente.id, usuarioId, order.deviceType, order.brand, order.model, order.color,
       order.falla_reportada, order.servicio_solicitado, order.costo_estimado, base === null ? order.costo_estimado || 0 : base/100,
       order.anticipo, order.costo_estimado === null, order.costo_estimado === null ? 'Pendiente de presupuesto' : null,
@@ -142,7 +142,7 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     if (order.anticipo > 0) await cajaService.registerMovimiento({
       usuario_id: usuarioId, tipo_movimiento: 'anticipo', metodo_pago: order.paymentMethod, monto: order.anticipo,
       descripcion: `Anticipo de orden ${folio}`, referencia_tipo: 'orden', referencia_id: created.id
-    }, { client: db, lock: true });
+    }, { client: db, lock: true, electronicOrderPayment: true });
     await db.query(`INSERT INTO auditoria_ordenes (orden_id, usuario_id, accion, detalle)
       VALUES ($1, $2, 'crear', $3::jsonb)`, [created.id, usuarioId, JSON.stringify({ folio, origen: 'recepcion_rapida', anticipo: order.anticipo, costo: order.costo_estimado })]);
     await db.query('COMMIT');

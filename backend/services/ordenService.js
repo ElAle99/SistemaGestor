@@ -1083,9 +1083,11 @@ async function changeAdditionalRepair(orderId, lineId, data, actor) {
       }
       if (data.refundCents !== advance - total) throw invalid('El importe a devolver cambió. Revisa la orden.');
       const { rows: movements } = await pool.query(
-        `SELECT tipo_movimiento, metodo_pago, monto FROM caja_movimientos
+        `SELECT tipo_movimiento, metodo_pago, monto, false AS sin_turno FROM caja_movimientos
          WHERE negocio_id = app_tenant_id() AND referencia_tipo = 'orden' AND referencia_id = $1
-         ORDER BY id`, [orderId]
+         UNION ALL
+         SELECT tipo_movimiento, metodo_pago, monto, true AS sin_turno FROM caja_pagos_electronicos
+         WHERE negocio_id = app_tenant_id() AND referencia_id = $1`, [orderId]
       );
       const credits = movements.filter(entry => entry.tipo_movimiento === 'anticipo');
       const refunds = movements.filter(entry => entry.tipo_movimiento === 'devolucion');
@@ -1100,7 +1102,7 @@ async function changeAdditionalRepair(orderId, lineId, data, actor) {
         usuario_id: actor, tipo_movimiento: 'devolucion', metodo_pago: credits[0].metodo_pago,
         monto: (advance - total) / 100, descripcion: `Devolución autorizada por reparación cancelada. Orden ${order.folio}: ${reason}`,
         referencia_tipo: 'orden', referencia_id: orderId
-      }, { client: pool, lock: true });
+      }, { client: pool, lock: true, electronicOrderPayment: true, electronicOnly: credits[0].sin_turno });
       if (!movement) throw invalid('Abre Caja para registrar y conciliar la devolución autorizada.');
       refund = advance - total;
     }
@@ -1187,7 +1189,7 @@ async function createOrderRecord(data, lines = null) {
     'firma_imagen', 'firma',
     'costo_estimado', 'anticipo', 'costo_real', 'costo_refaccion', 'mano_obra',
     'tipo_orden', 'pendiente_presupuesto',
-    'estado', 'estado_pago', 'status_reason', 'fecha_entrega_estimada', 'fotografias'
+    'estado', 'estado_pago', 'status_reason', 'pagado_en', 'fecha_entrega_estimada', 'fotografias'
   ];
   const values = [
     folio, clienteId, data.usuario_creador_id || 1,
@@ -1206,7 +1208,7 @@ async function createOrderRecord(data, lines = null) {
     financials.totalRefacciones,
     financials.manoObra,
     data.tipo_orden || data.orderType || 'Reparación directa', pendientePresupuesto,
-    estado, paymentStatus, pendientePresupuesto ? 'Pendiente de presupuesto' : (data.status_reason || null), data.estimatedDate || null, fotografias
+    estado, paymentStatus, pendientePresupuesto ? 'Pendiente de presupuesto' : (data.status_reason || null), paymentStatus === 'Pagado' ? new Date() : null, data.estimatedDate || null, fotografias
   ];
   const placeholders = values.map((_, index) => `$${index + 1}`).join(',');
   const result = await pool.query(
@@ -1251,7 +1253,7 @@ async function createOrderRecord(data, lines = null) {
       descripcion: `Anticipo de orden ${folio}`,
       referencia_tipo: 'orden',
       referencia_id: ordenId
-    }, { client: pool, lock: true });
+    }, { client: pool, lock: true, electronicOrderPayment: true });
   }
 
   return getOrdenById(ordenId);

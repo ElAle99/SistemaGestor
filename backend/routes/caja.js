@@ -110,6 +110,14 @@ router.get('/historial', authMiddleware, async (req, res) => {
   }
 });
 
+router.get('/pagos-electronicos', authMiddleware, async (req, res) => {
+  try {
+    res.json(await cajaService.getElectronicOrderPayments({ all: req.query.reporte === '1' }));
+  } catch (error) {
+    sendCajaError(res, error);
+  }
+});
+
 router.get('/:id', authMiddleware, async (req, res) => {
   try {
     const caja = await cajaService.getCajaConDetalle(parseInt(req.params.id, 10));
