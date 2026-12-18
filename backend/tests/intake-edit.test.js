@@ -14,7 +14,7 @@ const order={
 function fixture(){
   const updates=[],lines=[],audit=[];
   const edit=vm.runInNewContext('(async function editIntake'+editSource+')',{
-    require: () => require('../services/repairLines'),
+    renewedTerms:Symbol(),require: () => require('../services/repairLines'),
     updateOrderRecord:async(id,patch)=>updates.push({id,patch}),
     replaceRepairLines:async(id,data)=>lines.push({id,data}),
     pool:{query:async(_sql,args)=>audit.push(JSON.parse(args[3]))}
@@ -34,7 +34,8 @@ test('signed terms require a new signature before touching repairs',async()=>{
   const f=fixture(),partidas_reparacion=[{id:9,descripcion:'Batería',precio:200}];
   await assert.rejects(f.edit(order,{partidas_reparacion},2),{statusCode:422});
   assert.equal(f.lines.length,0);
-  await f.edit(order,{partidas_reparacion,precio_principal:1600,firma_autorizacion:image},2);
+  await assert.rejects(f.edit(order,{partidas_reparacion,firma_autorizacion:image},2),{statusCode:422});
+  await f.edit(order,{partidas_reparacion,precio_principal:1600,firma_autorizacion:image.replace('CAQ','CAU')},2);
   assert.equal(f.lines.length,1);
   assert.equal(f.updates[0].patch.costo_estimado,1800);
   assert.equal(Object.hasOwn(f.updates[0].patch,'anticipo'),false);

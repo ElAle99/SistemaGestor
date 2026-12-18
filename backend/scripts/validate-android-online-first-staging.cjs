@@ -298,6 +298,35 @@ async function main() {
         assert.equal((await req('/operations/cancel',cancel)).body.cancelled,true);
         assert.equal((await op(cancel)).body.cancelled,true);
       }
+      stage='proteccion transversal de firma';
+      const signedPath='/api/ordenes/'+id;
+      const frozen=(await req('/orders/'+id)).body;
+      const makeWire=(data,kind='edit-intake')=>({...edit,operationId:crypto.randomUUID(),baseVersion:frozen.version,kind,data});
+      const line=frozen.order.reparaciones_adicionales[0];
+      const changes={partidas_reparacion:frozen.order.reparaciones_adicionales.map(({id,descripcion,precio})=>({id,descripcion,precio:id===line.id?375:precio}))};
+      for(const patch of [{servicio_solicitado:'Otro'},{costo_real:1550},{firma_imagen:null},changes]){
+        assert.equal((await request(signedPath,patch,a.token,'PUT')).status,422);
+      }
+      const repairsPath=signedPath+'/reparaciones-adicionales';
+      assert.equal((await request(repairsPath,{descripcion:'Extra',precio:20},a.token,'POST',crypto.randomUUID())).status,422);
+      for(const action of ['edit','cancel','cancel-refund']){
+        const payload={action,price:80,description:'Cambio',reason:marker,version:frozen.order.repair_version};
+        assert.equal((await request(repairsPath+'/'+line.id+'/cambio',payload,a.token,'POST',crypto.randomUUID())).status,422);
+      }
+      assert.equal((await op(makeWire(changes,'edit-repairs'))).status,422);
+      assert.equal((await op(makeWire({...changes,firma_autorizacion:snap.order.firma_imagen}))).status,422);
+      const oldEdit=makeWire({servicio_solicitado:'Otro'},'update');
+      delete oldEdit.flow;
+      assert.equal((await op(oldEdit)).status,422);
+      assert.equal((await req('/orders/'+id)).body.version,frozen.version);
+      const freshSignature='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const authorized=makeWire({...changes,precio_principal:900.25,firma_autorizacion:freshSignature});
+      for(let i=0;i<2;i++)assert.equal((await op(authorized)).status,200);
+      const revised=(await req('/orders/'+id)).body.order;
+      assert.equal(revised.firma_imagen,freshSignature);
+      assert.equal(Number(revised.mano_obra),900.25);
+      assert.equal(Number(revised.costo_real ?? revised.costo_estimado),1525.25);
+      report('PASS firma protegida en web, Android anterior y actual, cambio autorizado y replay');
       report('PASS firma, edicion, recibos, aislamiento y cancelacion avanzada');
       stage='partidas con importes';
     }
@@ -411,6 +440,35 @@ async function main() {
     assert.equal(final.reparaciones_adicionales[0].id,initial.order.reparaciones_adicionales[0].id);
     const count=(await admin.query("SELECT count(*)::int n FROM caja_movimientos WHERE negocio_id=$1 AND referencia_tipo='orden' AND referencia_id=$2",[a.id,orderId])).rows[0].n;
     assert.equal(count,1);
+    stage='saldo exacto y anticipo inmutable';
+    const reprice=async price=>{
+      const snapshot=(await req('/orders/'+orderId)).body;
+      return op({kind:'edit-intake',flow:'online-first',orderId,operationId:crypto.randomUUID(),baseVersion:snapshot.version,data:{precio_principal:price}});
+    };
+    assert.equal((await reprice(900.35)).status,200);
+    const priced=(await req('/orders/'+orderId)).body.order;
+    assert.equal(Number(priced.mano_obra),900.35);
+    assert.equal(Number(priced.costo_estimado),1450.35);
+    assert.equal(Number(priced.costo_real),1450.35);
+    assert.equal(Number(priced.anticipo),200);
+    assert.equal(priced.estado_pago,'Pendiente');
+    assert.equal((await request('/api/pos/order/'+encodeURIComponent(priced.folio),undefined,a.token)).body.saldo_pendiente,1250.35);
+    const simple=await op({...online,operationId:crypto.randomUUID(),data:{...online.data,costo_estimado:800,anticipo:200}});
+    const simplePath='/api/ordenes/'+simple.body.orderId;
+    assert.equal((await request(simplePath,{mano_obra:220.10},a.token,'PUT')).status,200);
+    const labor=(await request(simplePath,undefined,a.token)).body;
+    assert.equal(Number(labor.costo_real ?? labor.costo_estimado),220.10);
+    assert.equal(Number(labor.mano_obra),220.10);
+    assert.equal((await request(simplePath,{costo_estimado:199.99},a.token,'PUT')).status,422);
+    assert.equal((await request(simplePath,{costo_estimado:200},a.token,'PUT')).status,200);
+    const settled=(await request(simplePath,undefined,a.token)).body;
+    assert.equal(Number(settled.mano_obra),200);
+    assert.equal(Number(settled.anticipo),200);
+    assert.equal(settled.estado_pago,'Pagado');
+    assert.ok(settled.pagado_en);
+    assert.equal((await request('/api/pos/order/'+encodeURIComponent(settled.folio),undefined,a.token)).body.saldo_pendiente,0);
+    assert.equal((await admin.query("SELECT count(*)::int n FROM caja_movimientos WHERE negocio_id=$1 AND referencia_tipo='orden' AND referencia_id=$2",[a.id,simple.body.orderId])).rows[0].n,1);
+    report('PASS precio, mano de obra, saldo, pago exacto y movimiento unico');
     stage='alta avanzada y rollback';
     const pricedFull={...draft,kind:'create-full',operationId:crypto.randomUUID(),data:{...draft.data,
       clientName:marker+'-priced-full',mano_obra:800}};
@@ -458,6 +516,7 @@ async function cleanup() {
   let failed=false;
   try {await main();} catch (error) {
     failed=true;
+    report('Linea de prueba '+(error.stack?.match(/staging.cjs:(\d+)/)?.[1] || '-'));
     report(stage==='preflight'?'FAIL comprobacion: '+checkName+' | '+diagnostic(error):'FAIL fase: '+stage+' (detalles sensibles suprimidos)');
   }
   finally {

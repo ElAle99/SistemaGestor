@@ -110,6 +110,8 @@ router.post('/operations',authMiddleware,async(req,res)=>{
    if(op.kind==='update'){
     // Offline edits touch descriptive fields only; no stock, customer or money side effects.
     const fields={deviceType:'tipo_equipo',brand:'marca',model:'modelo',imei:'imei1',imei2:'imei2',serial:'serie',color:'color',falla_reportada:'falla_reportada',servicio_solicitado:'servicio_solicitado',descripcion_falla:'descripcion_falla',estimatedDate:'fecha_entrega_estimada',inspeccion_obs:'otros_insp',lock_type:'lock_type',lock_pin:'lock_pin',lock_pass:'lock_pass',lock_pattern:'lock_pattern'};
+    if(current.firma_imagen && Object.hasOwn(op.data,'servicio_solicitado') && op.data.servicio_solicitado!==current.servicio_solicitado)
+      throw fail(422,'El servicio firmado requiere una nueva autorización.');
     const entries=Object.entries(fields).filter(([field])=>op.data[field]!==undefined);
     for(const [field] of entries)if(op.data[field]!=null && (typeof op.data[field]!=='string' || op.data[field].length>10000))throw fail(400,'Campo de orden inválido.');
     if(entries.length)await db.query('UPDATE ordenes_servicio SET '+entries.map(([,column],i)=>column+'=$'+(i+1)).join(',')+' WHERE negocio_id=app_tenant_id() AND id=$'+(entries.length+1),[...entries.map(([field])=>op.data[field]),op.orderId]);

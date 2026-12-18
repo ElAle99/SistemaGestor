@@ -841,7 +841,13 @@ async function getOrdenById(id) {
   return formatted;
 }
 
-async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
+// Only editIntake can pass this internal capability after validating new terms.
+const renewedTerms = Symbol('renewedTerms');
+function guardTerms(order, approval) {
+  if ((order.firma_imagen || order.firma) && approval !== renewedTerms)
+    throw repairLines.invalid('Los servicios firmados requieren una nueva autorización desde Editar orden.');
+}
+async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1, approval) {
   const descripcion = normalizeTextValue(data.descripcion);
   const precioServicio = Number(data.precio || 0);
   const nuevasRefacciones = normalizeOrderRefacciones(data.refacciones || []);
@@ -849,7 +855,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
     (sum, part) => sum + (Number(part.cantidad) * Number(part.precio_unitario)),
     0
   );
-  const precio = precioServicio + totalNuevasRefacciones;
+  const precio = repairLines.money(repairLines.cents(data.precio || 0) + Math.round(totalNuevasRefacciones * 100));
   if (!descripcion) {
     const error = new Error('Describe la reparación adicional.');
     error.statusCode = 400;
@@ -865,7 +871,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
   try {
     await client.query('BEGIN');
     const orderResult = await client.query(
-      `SELECT id, folio, estado, estado_pago, costo_estimado, costo_real, COALESCE(fecha_actualizacion, fecha_creacion)::text AS repair_revision
+      `SELECT id, folio, estado, estado_pago, firma_imagen, firma, costo_estimado, costo_real, COALESCE(fecha_actualizacion, fecha_creacion)::text AS repair_revision
        FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE`,
       [ordenId]
     );
@@ -875,6 +881,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
       throw error;
     }
     const order = orderResult.rows[0];
+    guardTerms(order, approval);
     if (data.version !== undefined && (order.repair_revision || '') !== data.version) {
       throw Object.assign(new Error('La orden cambió. Vuelve a abrirla antes de añadir la reparación.'), { statusCode: 409 });
     }
@@ -916,7 +923,7 @@ async function addReparacionAdicional(ordenId, data = {}, usuarioId = 1) {
     const updated = await client.query(
       `UPDATE ordenes_servicio
        SET costo_real = CASE
-             WHEN costo_real IS NULL OR costo_real <= 0 THEN COALESCE(costo_estimado, 0) + $1
+             WHEN costo_real IS NULL THEN COALESCE(costo_estimado, 0) + $1
              ELSE costo_real + $1
            END,
            costo_estimado = COALESCE(costo_estimado, 0) + $1,
@@ -1059,11 +1066,12 @@ async function editIntake(current, data, actor) {
   const beforeLines=current.reparaciones_adicionales;
   const lines=has('partidas_reparacion')?repairs.parse(data,{existing:true}):beforeLines;
   const oldAddons=repairs.sum(beforeLines);
-  const oldBase=repairs.cents(current.costo_real ?? current.costo_estimado)-oldAddons;
+  const oldBase=repairs.cents(current.costo_real ?? current.costo_estimado ?? 0)-oldAddons;
   const base=has('precio_principal')?(data.precio_principal===null?0:repairs.cents(data.precio_principal)):oldBase;
   const total=repairs.money(base+repairs.sum(lines));
   const service=patch.servicio_solicitado ?? current.servicio_solicitado;
   const authorizationChanged=service!==current.servicio_solicitado || base!==oldBase ||
+    (has('precio_principal') && (data.precio_principal===null)!==Boolean(current.pendiente_presupuesto)) ||
     JSON.stringify(lines.map(line=>[line.descripcion,Number(line.precio)]))!==
     JSON.stringify(beforeLines.map(line=>[line.descripcion,Number(line.precio)]));
   const signature=data.firma_autorizacion;
@@ -1071,6 +1079,8 @@ async function editIntake(current, data, actor) {
      (current.estado_pago==='Pagado' || ['Entregado','Cancelado','Cerrado'].includes(current.status))) {
     throw repairs.invalid('La orden requiere una revisión autorizada para cambiar el servicio o sus importes.');
   }
+  if(current.firma_imagen && authorizationChanged && signature===current.firma_imagen)
+    throw repairs.invalid('Se requiere una firma nueva para los cambios.');
   if((current.firma_imagen && authorizationChanged || has('firma_autorizacion')) &&
      (typeof signature!=='string' || signature.length>262144 || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(signature))) {
     throw repairs.invalid('Se requiere una nueva firma para autorizar estos servicios.');
@@ -1080,11 +1090,10 @@ async function editIntake(current, data, actor) {
     if(has('precio_principal') && base<oldBase && (current.refacciones || []).length) {
       throw repairs.invalid('Revisa las refacciones registradas antes de reducir el precio principal.');
     }
-    if(has('partidas_reparacion'))await replaceRepairLines(id,data,actor);
+    if(has('partidas_reparacion'))await replaceRepairLines(id,data,actor,signature ? renewedTerms : undefined);
     if(has('precio_principal')){
-      const delta=base-oldBase;
-      patch.costo_estimado=data.precio_principal===null && !lines.length?null:repairs.money(repairs.cents(current.costo_estimado)+delta+repairs.sum(lines)-oldAddons);
-      if(current.costo_real!==null)patch.costo_real=total;
+      patch.costo_estimado=data.precio_principal===null && !lines.length?null:total;
+      if(current.costo_real!=null || lines.length)patch.costo_real=patch.costo_estimado;
       patch.pendiente_presupuesto=patch.costo_estimado===null;
     }
   }
@@ -1094,10 +1103,10 @@ async function editIntake(current, data, actor) {
       [id,actor,'autorizar',JSON.stringify({firma_anterior:current.firma_imagen,autorizacion_cliente:{consentimiento_version:1,
         firma_imagen:signature,servicios:[{descripcion:service,precio:base/100},...lines.map(({descripcion,precio})=>({descripcion,precio:Number(precio)}))]}})]);
   }
-  return updateOrderRecord(id,patch);
+  return updateOrderRecord(id,patch,signature ? renewedTerms : undefined);
 }
 
-async function replaceRepairLines(orderId, data, actor) {
+async function replaceRepairLines(orderId, data, actor, approval) {
   const repairs = require('./repairLines');
   const lines = repairs.parse(data, { existing: true });
   if (!lines) throw repairs.invalid('Falta la lista de reparaciones.');
@@ -1112,15 +1121,19 @@ async function replaceRepairLines(orderId, data, actor) {
       throw repairs.invalid('Cancela esa reparación desde el panel e indica el motivo.');
     }
 
-    for (const line of lines) {
+    // Apply increases before reductions so an intermediate subtotal cannot settle the order.
+    const delta = line => repairs.cents(line.precio) - repairs.cents(byId.get(String(line.id))?.precio ?? 0);
+    for (const line of [...lines].sort((a,b) => Math.sign(delta(b))-Math.sign(delta(a)))) {
       if (line.id === null) {
-        await addReparacionAdicional(orderId, line, actor);
+        guardTerms(current, approval);
+        await addReparacionAdicional(orderId, line, actor, approval);
       } else {
         const previous = byId.get(String(line.id));
         if (previous.descripcion === line.descripcion && Number(previous.precio) === line.precio) continue;
+        guardTerms(current, approval);
         await changeAdditionalRepair(orderId, Number(line.id), {
           action: 'edit', version: current.repair_version, description: line.descripcion, price: line.precio
-        }, actor);
+        }, actor, approval);
       }
       current = await getOrdenById(orderId);
     }
@@ -1128,7 +1141,7 @@ async function replaceRepairLines(orderId, data, actor) {
   });
 }
 
-async function changeAdditionalRepair(orderId, lineId, data, actor) {
+async function changeAdditionalRepair(orderId, lineId, data, actor, approval) {
   const invalid = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
   if (![orderId, lineId].every(id => Number.isSafeInteger(id) && id > 0)) throw invalid('Reparación inválida.');
   if (!['edit', 'cancel', 'cancel-refund', 'status'].includes(data.action)) throw invalid('Acción inválida.');
@@ -1156,6 +1169,7 @@ async function changeAdditionalRepair(orderId, lineId, data, actor) {
     await pool.query('UPDATE orden_reparaciones_adicionales SET estado_reparacion = $1 WHERE negocio_id = app_tenant_id() AND id = $2', [data.status, lineId]);
     after = { estado: data.status };
   } else {
+    guardTerms(order, approval);
     const refundAuthorized = data.action === 'cancel-refund';
     const cancelled = data.action === 'cancel' || refundAuthorized;
     const reason = typeof data.reason === 'string' ? data.reason.trim() : '';
@@ -1224,8 +1238,10 @@ async function changeAdditionalRepair(orderId, lineId, data, actor) {
     SET costo_estimado = CASE WHEN $1::numeric = 0 THEN costo_estimado ELSE COALESCE(costo_estimado, 0) + $1 END,
         costo_real = costo_real + $1,
         anticipo = CASE WHEN $3::numeric > 0 THEN anticipo - $3 ELSE anticipo END,
-        estado_pago = CASE WHEN $3::numeric = 0 THEN estado_pago
-          WHEN anticipo - $3 > 0 THEN 'Pagado' ELSE 'Pendiente' END,
+        estado_pago = CASE WHEN $1::numeric = 0 AND $3::numeric = 0 THEN estado_pago
+          WHEN anticipo - $3 > 0 AND anticipo - $3 = COALESCE(costo_real,costo_estimado,0) + $1 THEN 'Pagado' ELSE 'Pendiente' END,
+        pagado_en = CASE WHEN $1::numeric = 0 AND $3::numeric = 0 THEN pagado_en
+          WHEN anticipo - $3 > 0 AND anticipo - $3 = COALESCE(costo_real,costo_estimado,0) + $1 THEN COALESCE(pagado_en,CURRENT_TIMESTAMP) ELSE NULL END,
         fecha_actualizacion = CURRENT_TIMESTAMP
     WHERE negocio_id = app_tenant_id() AND id = $2`, [delta / 100, orderId, refund / 100]);
   await pool.query(`INSERT INTO auditoria_ordenes (orden_id, usuario_id, accion, detalle)
@@ -1365,7 +1381,7 @@ async function updateOrden(id, data) {
   return orderTransaction(()=>updateOrderRecord(id,data));
 }
 
-async function updateOrderRecord(id, data) {
+async function updateOrderRecord(id, data, approval) {
   const oldOrderRes = await pool.query(
     'SELECT * FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE',
     [id]
@@ -1397,11 +1413,41 @@ async function updateOrderRecord(id, data) {
     manoObra:oldOrder.mano_obra,
     refacciones:current.refacciones
   };
-  if(breakdownChanged && addons)financials.totalReparacion=repairLines.money(Math.round(financials.totalReparacion*100)+addons);
-  if(breakdownChanged && !has('costo_real'))financials.costoReal=oldOrder.costo_real!==null && Number(oldOrder.costo_real)===Number(oldOrder.costo_estimado)
-    ? financials.totalReparacion : oldOrder.costo_real;
-  const nextAnticipo=oldOrder.estado_pago !== 'Pagado' && !preserveLegacyPrices && has('anticipo')?normalizeMoneyValue(data.anticipo):normalizeMoneyValue(oldOrder.anticipo);
+
+  const amount = value => repairLines.cents(value === '' ? 0 : value ?? 0);
+  if (!preserveLegacyPrices) {
+    for (const field of ['mano_obra','costo_estimado','costo_real','costo_refaccion','anticipo']) {
+      if (has(field)) amount(data[field]);
+    }
+  }
+  const nextAnticipo = repairLines.money(amount(!preserveLegacyPrices && has('anticipo') ? data.anticipo : oldOrder.anticipo));
+  const oldTotal = repairLines.cents(oldOrder.costo_real ?? oldOrder.costo_estimado ?? 0);
+  const pricing = !preserveLegacyPrices && (breakdownChanged || has('costo_real') || has('costo_estimado'));
+  if(pricing){
+    // A partial estimate supersedes the old actual total. A breakdown includes extras exactly once.
+    const parts = partsChanged
+      ? financials.refacciones.reduce((sum, item) => sum + Math.round(item.subtotal * 100), 0)
+      : amount(financials.totalRefacciones);
+    financials.totalRefacciones = repairLines.money(parts);
+    const effective = breakdownChanged
+      ? repairLines.money(amount(financials.manoObra) + parts + addons)
+      : has('costo_real') ? data.costo_real ?? financials.totalReparacion : data.costo_estimado;
+    const total = amount(effective);
+    financials.manoObra = repairLines.money(total - parts - addons);
+    financials.totalReparacion = effective == null ? null : repairLines.money(total);
+    financials.costoReal = effective == null || (oldOrder.costo_real == null && financials.costoReal == null)
+      ? null : repairLines.money(total);
+  }
+  const total = repairLines.cents(financials.costoReal ?? financials.totalReparacion ?? 0);
+  const paid = repairLines.cents(nextAnticipo);
   const previousAnticipo = normalizeMoneyValue(oldOrder.anticipo);
+  if ((pricing || nextAnticipo!==previousAnticipo) && paid>total)
+    throw repairLines.invalid('El total no puede ser inferior al anticipo.');
+  if ((has('servicio_solicitado') && normalizeTextValue(data.servicio_solicitado)!==oldOrder.servicio_solicitado) ||
+      total!==oldTotal || (pricing && amount(financials.manoObra)!==amount(oldOrder.mano_obra)) ||
+      (has('firma_imagen') && data.firma_imagen!==current.firma_imagen) ||
+      (has('pendiente_presupuesto') && Boolean(data.pendiente_presupuesto)!==Boolean(oldOrder.pendiente_presupuesto)))
+    guardTerms(oldOrder,approval);
   const anticipoDelta = Number((nextAnticipo - previousAnticipo).toFixed(2));
   const anticipoMetodoPago = data.metodo_pago_anticipo || data.metodo_pago_abono || data.advancePaymentMethod || data.metodo_pago || 'Efectivo';
   if (anticipoDelta !== 0) {
@@ -1487,6 +1533,12 @@ async function updateOrderRecord(id, data) {
     sec_imei_mod: data.sec_imei_mod || null
   };
 
+  if (pricing || anticipoDelta!==0) {
+    const settled=paid>0 && paid===total;
+    updates.estado_pago=settled?'Pagado':'Pendiente';
+    updates.pagado_en=settled?(oldOrder.pagado_en || new Date()):null;
+  }
+  if (approval===renewedTerms)updates.firma=data.firma_imagen;
   if (fotografias !== undefined) {
     updates.fotografias = fotografias;
   }
@@ -1788,7 +1840,7 @@ async function getPosOrderByFolio(folio) {
   const total = Number(order.costo_real ?? order.costo_estimado ?? 0);
   const anticipo = Number(order.anticipo || 0);
   const paid = order.estado_pago === 'Pagado';
-  const saldo = paid ? 0 : Math.max(total - anticipo, 0);
+  const saldo = paid ? 0 : Math.max(Math.round(total*100)-Math.round(anticipo*100),0)/100;
   return {
     id: order.id,
     folio: order.folio,
@@ -1828,7 +1880,7 @@ async function payOrderBalance({
     const order = orderRes.rows[0];
     const total = Number(order.costo_real ?? order.costo_estimado ?? 0);
     const anticipo = Number(order.anticipo || 0);
-    const saldo = order.estado_pago === 'Pagado' ? 0 : Math.max(total - anticipo, 0);
+    const saldo = order.estado_pago === 'Pagado' ? 0 : Math.max(Math.round(total*100)-Math.round(anticipo*100),0)/100;
     if (saldo <= 0) throw new Error('La orden no tiene saldo pendiente.');
     const payment = normalizeSalePayment({
       metodo_pago,
@@ -2255,7 +2307,7 @@ async function createVenta(data) {
 
         const total = Number(order.costo_real ?? order.costo_estimado ?? 0);
         const anticipo = Number(order.anticipo || 0);
-        const saldo = Math.max(total - anticipo, 0);
+        const saldo = Math.max(Math.round(total*100)-Math.round(anticipo*100),0)/100;
         if (saldo <= 0) throw new Error('La orden no tiene saldo pendiente.');
 
         const equipo = `${order.tipo_equipo || 'Equipo'} ${order.marca || ''} ${order.modelo || ''}`.trim();
