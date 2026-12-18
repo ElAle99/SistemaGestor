@@ -995,6 +995,108 @@ async function orderTransaction(action) {
   }
 }
 
+async function editIntake(current, data, actor) {
+  const repairs = require('./repairLines');
+  const id = current.id;
+  const has = key => Object.hasOwn(data, key);
+  const textFields = {clientName:200,clientPhone:20,clientPhoneAlt1:20,deviceType:50,brand:100,model:100,color:50,
+    falla_reportada:10000,servicio_solicitado:10000};
+  const allowed = new Set([...Object.keys(textFields),'lock_type','lock_pin','lock_pass','lock_pattern',
+    'inspeccion_visual','accesorios_entregados','precio_principal','partidas_reparacion','firma_autorizacion']);
+  if (Object.keys(data).some(key=>!allowed.has(key))) throw repairs.invalid('Campo de recepción inválido.');
+  const patch = {usuario_creador_id:actor};
+  for (const [key,max] of Object.entries(textFields)) {
+    if (!has(key)) continue;
+    const value=data[key];
+    if (typeof value!=='string' || value.length>max || (!value.trim() && !['clientPhone','clientPhoneAlt1','color'].includes(key))) {
+      throw repairs.invalid('Revisa el dato capturado.');
+    }
+    if (['clientPhone','clientPhoneAlt1'].includes(key) && value && (!/^\+?[\d ().-]+$/.test(value) || !/\d/.test(value))) {
+      throw repairs.invalid('El contacto debe ser un teléfono válido.');
+    }
+    patch[key]=value;
+  }
+  if (has('clientName')) {
+    // Keep structured surnames when the edited display name still ends in those surnames.
+    const suffix=[current.clientLastNamePaternal,current.clientLastNameMaternal].filter(Boolean).join(' ');
+    if(suffix){
+      if(!patch.clientName.endsWith(' '+suffix))throw repairs.invalid('Conserva los apellidos del cliente o actualízalos desde Clientes.');
+      patch.clientName=patch.clientName.slice(0,-suffix.length-1);
+    }
+  }
+  if (['lock_type','lock_pin','lock_pass','lock_pattern'].some(has)) {
+    const {lock_type:type,lock_pin:pin,lock_pass:pass,lock_pattern:pattern}=data;
+    if(!['Ninguno','PIN','Contraseña','Patrón'].includes(type) ||
+       (pin!=null && (type!=='PIN' || typeof pin!=='string' || !/^\d{1,20}$/.test(pin))) ||
+       (pass!=null && (type!=='Contraseña' || typeof pass!=='string' || pass.length>100)) ||
+       (pattern!=null && (type!=='Patrón' || typeof pattern!=='string' || !/^[1-9](?:-[1-9]){0,8}$/.test(pattern) ||
+          new Set(pattern.split('-')).size!==pattern.split('-').length)))throw repairs.invalid('Acceso del equipo inválido.');
+    Object.assign(patch,{lock_type:type,lock_pin:pin || null,lock_pass:pass || null,lock_pattern:pattern || null});
+  }
+  function checklist(key){
+    const values=data[key];
+    if(!Array.isArray(values) || values.length>40 || values.some(value=>typeof value!=='string' || !value.trim() || value.length>250))
+      throw repairs.invalid('Revisa las selecciones de recepción.');
+    return new Set(values);
+  }
+  if(has('inspeccion_visual')){
+    const values=checklist('inspeccion_visual');
+    const flags={vis_pantalla_rota:'Pantalla rota',vis_pantalla_manchada:'Pantalla manchada',vis_pantalla_rayada:'Pantalla rayada',
+      vis_botones:'Botones dañados',vis_tapa:'Tapa rota',vis_tapa_rayada:'Tapa rayada',vis_camara:'Cámara dañada',
+      vis_lente_camara_roto:'Lente de cámara roto',vis_marco:'Marco golpeado',vis_puerto:'Puerto dañado',vis_humedad:'Humedad',
+      vis_no_enciende:'No enciende',vis_doblado:'Equipo doblado',vis_tornillos:'Tornillos faltantes'};
+    for(const [key,label] of Object.entries(flags))if(current[key]){patch[key]=values.has(label);values.delete(label);}
+    const notes=String(current.inspeccion_obs || '').replace(/^Inspección visual: [^\n]+(?:\n\n)?/,'');
+    patch.inspeccion_obs=[[...values].length?'Inspección visual: '+[...values].join('; '):'',notes].filter(Boolean).join('\n\n');
+  }
+  if(has('accesorios_entregados')){
+    const values=checklist('accesorios_entregados');
+    const flags={acc_funda:'Funda',acc_sim:'SIM',acc_memoria:'Memoria',acc_cargador:'Cargador',acc_cable:'Cable',acc_caja:'Caja',acc_templado:'Cristal templado'};
+    for(const [key,label] of Object.entries(flags))if(current[key]){patch[key]=values.has(label);values.delete(label);}
+    patch.acc_otro_text=[...values].join('; ');
+  }
+
+  const beforeLines=current.reparaciones_adicionales;
+  const lines=has('partidas_reparacion')?repairs.parse(data,{existing:true}):beforeLines;
+  const oldAddons=repairs.sum(beforeLines);
+  const oldBase=repairs.cents(current.costo_real ?? current.costo_estimado)-oldAddons;
+  const base=has('precio_principal')?(data.precio_principal===null?0:repairs.cents(data.precio_principal)):oldBase;
+  const total=repairs.money(base+repairs.sum(lines));
+  const service=patch.servicio_solicitado ?? current.servicio_solicitado;
+  const authorizationChanged=service!==current.servicio_solicitado || base!==oldBase ||
+    JSON.stringify(lines.map(line=>[line.descripcion,Number(line.precio)]))!==
+    JSON.stringify(beforeLines.map(line=>[line.descripcion,Number(line.precio)]));
+  const signature=data.firma_autorizacion;
+  if((has('precio_principal') || has('partidas_reparacion') || has('servicio_solicitado')) &&
+     (current.estado_pago==='Pagado' || ['Entregado','Cancelado','Cerrado'].includes(current.status))) {
+    throw repairs.invalid('La orden requiere una revisión autorizada para cambiar el servicio o sus importes.');
+  }
+  if((current.firma_imagen && authorizationChanged || has('firma_autorizacion')) &&
+     (typeof signature!=='string' || signature.length>262144 || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(signature))) {
+    throw repairs.invalid('Se requiere una nueva firma para autorizar estos servicios.');
+  }
+  if(has('precio_principal') || has('partidas_reparacion')){
+    if(total<current.anticipo)throw repairs.invalid('El total no puede ser inferior a los pagos recibidos.');
+    if(has('precio_principal') && base<oldBase && (current.refacciones || []).length) {
+      throw repairs.invalid('Revisa las refacciones registradas antes de reducir el precio principal.');
+    }
+    if(has('partidas_reparacion'))await replaceRepairLines(id,data,actor);
+    if(has('precio_principal')){
+      const delta=base-oldBase;
+      patch.costo_estimado=data.precio_principal===null && !lines.length?null:repairs.money(repairs.cents(current.costo_estimado)+delta+repairs.sum(lines)-oldAddons);
+      if(current.costo_real!==null)patch.costo_real=total;
+      patch.pendiente_presupuesto=patch.costo_estimado===null;
+    }
+  }
+  if(signature){
+    patch.firma_imagen=signature;
+    await pool.query('INSERT INTO auditoria_ordenes (orden_id,usuario_id,accion,detalle) VALUES ($1,$2,$3,$4::jsonb)',
+      [id,actor,'autorizar',JSON.stringify({firma_anterior:current.firma_imagen,autorizacion_cliente:{consentimiento_version:1,
+        firma_imagen:signature,servicios:[{descripcion:service,precio:base/100},...lines.map(({descripcion,precio})=>({descripcion,precio:Number(precio)}))]}})]);
+  }
+  return updateOrderRecord(id,patch);
+}
+
 async function replaceRepairLines(orderId, data, actor) {
   const repairs = require('./repairLines');
   const lines = repairs.parse(data, { existing: true });
@@ -2436,6 +2538,7 @@ async function deleteEvento(id) {
 }
 
 module.exports = {
+  editIntake,
   validateUserLogin,
   getAllUsuarios,
   createUsuario,

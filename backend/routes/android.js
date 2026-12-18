@@ -23,7 +23,7 @@ function errorResponse(res,error){
  return res.status(error.statusCode || (error.code==='42P01'?503:500)).json({error:error.statusCode?error.message:'No se pudo completar la operación Android.'});
 }
 router.get('/capabilities',authMiddleware,async(req,res)=>{
- try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');const contacts = await pool.query("SELECT to_regclass('ordenes_servicio') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('ordenes_servicio') AND attname='notice_phone' AND NOT attisdropped) AS enabled");res.json({customerIdentity:contacts.rows[0].enabled,protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true,repairLines:true,partialOrderEdit:true});}catch(e){errorResponse(res,e);}
+ try{await pool.query('SELECT 1 FROM android_sync_receipts LIMIT 0');await pool.query('SELECT 1 FROM android_refresh_sessions LIMIT 0');const contacts = await pool.query("SELECT to_regclass('ordenes_servicio') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('ordenes_servicio') AND attname='notice_phone' AND NOT attisdropped) AS enabled");res.json({customerIdentity:contacts.rows[0].enabled,protocol:1,refresh:true,cancellation:true,orderLookup:true,onlineCreate:true,receiptLookup:true,repairLines:true,quickAuthorization:true,partialOrderEdit:true,intakeEdit:true});}catch(e){errorResponse(res,e);}
 });
 router.get('/receipts/:id',authMiddleware,async(req,res)=>{
  try{
@@ -64,14 +64,16 @@ router.post('/operations',authMiddleware,async(req,res)=>{
    const digest=version(op);
    const previous=(await db.query('SELECT request_hash,result FROM android_sync_receipts WHERE negocio_id=app_tenant_id() AND usuario_id=$1 AND operation_id=$2',[req.user.id,op.operationId])).rows[0];
    if(previous){if(previous.request_hash!==digest)throw fail(409,'La operación ya existe con otro contenido.');return previous.result;}
-   if(op.flow==='online-first' && op.kind==='edit-repairs'){
+   if(op.flow==='online-first' && ['edit-repairs','edit-intake'].includes(op.kind)){
     if(!['Administrador','Recepcionista'].includes(req.user.rol))throw fail(403,'No puedes editar partidas.');
-    if(!Number.isSafeInteger(op.orderId) || op.orderId<=0 || !op.data || Object.keys(op.data).some(key=>key!=='partidas_reparacion'))throw fail(422,'Edicion de partidas invalida.');
+    if(!Number.isSafeInteger(op.orderId) || op.orderId<=0 || !op.data || typeof op.data!=='object' || Array.isArray(op.data) || (op.kind==='edit-repairs' && Object.keys(op.data).some(key=>key!=='partidas_reparacion')))throw fail(422,'Edicion de partidas invalida.');
     await db.query('SELECT id FROM ordenes_servicio WHERE negocio_id=app_tenant_id() AND id=$1 FOR UPDATE',[op.orderId]);
     const current=await orders.getOrdenById(op.orderId);
     if(!current)throw fail(404,'Orden no encontrada.');
     if(version(current)!==op.baseVersion)throw fail(409,'La orden cambio. Consulta nuevamente las partidas.');
-    const updated=await orders.replaceRepairLines(op.orderId,op.data,req.user.id);
+    const updated=op.kind==='edit-intake'
+     ? await orders.editIntake(current,op.data,req.user.id)
+     : await orders.replaceRepairLines(op.orderId,op.data,req.user.id);
     const order={id:updated.id,negocio_id:req.user.negocio_id,folio:updated.folio};
     const outcome={operationId:op.operationId,orderId:order.id,order,deleted:false};
     await db.query('INSERT INTO android_sync_receipts(usuario_id,operation_id,request_hash,result) VALUES($1,$2,$3,$4::jsonb)',[req.user.id,op.operationId,digest,JSON.stringify(outcome)]);
@@ -82,6 +84,7 @@ router.post('/operations',authMiddleware,async(req,res)=>{
    if(onlineCreate){
     if(!['Administrador','Recepcionista'].includes(req.user.rol))throw fail(403,'No puedes registrar órdenes.');
     if(!op.data || typeof op.data!=='object' || Array.isArray(op.data))throw fail(400,'Datos de orden inválidos.');
+    if(op.kind==='create-full' && (op.data.autorizacion_cliente || op.data.anticipos_servicios))throw fail(422,'Usa la recepci\u00f3n r\u00e1pida para registrar la autorizaci\u00f3n.');
     const created=op.kind==='create-full'
      ? await orders.createOrden({...op.data,usuario_creador_id:req.user.id})
      : await createQuickOrder(op.data,req.user.id,req.user.negocio_id);
@@ -91,6 +94,7 @@ router.post('/operations',authMiddleware,async(req,res)=>{
     await db.query('INSERT INTO android_sync_receipts(usuario_id,operation_id,request_hash,result) VALUES($1,$2,$3,$4::jsonb)',[req.user.id,op.operationId,digest,JSON.stringify(outcome)]);
     return outcome;
    }
+   if(op.data?.autorizacion_cliente || op.data?.anticipos_servicios)throw fail(422,'La autorización y los anticipos por servicio requieren una operacion online-first.');
    if(op.data && Object.hasOwn(op.data,'partidas_reparacion'))throw fail(422,'Las partidas requieren una operacion online-first.');
    let current=null;
    if(op.kind!=='create'){
@@ -137,7 +141,8 @@ router.post('/operations',authMiddleware,async(req,res)=>{
 router.post('/operations/cancel',authMiddleware,async(req,res)=>{
  try{
   const op=req.body;
-  if(!op || !uuid(op.operationId) || !['create','update','status','delete'].includes(op.kind))throw fail(400,'Operación inválida.');
+  if(!op || !uuid(op.operationId) || !(['create','update','status','delete'].includes(op.kind) ||
+     (op.flow==='online-first' && ['create-full','edit-intake','edit-repairs'].includes(op.kind))))throw fail(400,'Operación inválida.');
   const result=await transaction(async db=>withAtomicClient(db,async()=>{
    await db.query('SELECT pg_advisory_xact_lock($1::bigint)',[String(req.user.negocio_id)]);
    const digest=version(op);

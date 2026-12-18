@@ -279,3 +279,37 @@ for (const extra of [
     assert.equal(h.calls.length, 0);
   });
 }
+
+const authorization = { firma_imagen: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jLeEAAAAASUVORK5CYII=' };
+
+test('signed intake stores an immutable audit snapshot and one combined cash movement', async () => {
+  const h = harness();
+  await h.createQuickOrder(valid({
+    partidas_reparacion: [{ descripcion: 'Altavoz', precio: 300 }],
+    anticipo: 550,
+    anticipos_servicios: [500, 50],
+    autorizacion_cliente: authorization
+  }), 7);
+  const order = h.calls.find(call => call.sql.includes('INSERT INTO ordenes_servicio'));
+  assert.equal(order.params[9], 1500);
+  assert.equal(h.calls.find(call => call.sql.includes('SET firma_imagen')).params[0], authorization.firma_imagen);
+  assert.equal(h.movements.length, 1);
+  assert.equal(h.movements[0].monto, 550);
+  const detail = JSON.parse(h.calls.find(call => call.sql.includes('INSERT INTO auditoria')).params[2]);
+  assert.deepEqual(detail.autorizacion_cliente, {
+    consentimiento_version: 1,
+    firma_imagen: authorization.firma_imagen,
+    servicios: [
+      { descripcion: 'Cambio de centro de carga', precio: 1200, anticipo: 500 },
+      { descripcion: 'Altavoz', precio: 300, anticipo: 50 }
+    ]
+  });
+});
+
+test('rejects an authorization without a signature or inconsistent deposits before writing', async () => {
+  for (const extra of [{ autorizacion_cliente: {} }, { anticipos_servicios: [300] }]) {
+    const h = harness();
+    await assert.rejects(h.createQuickOrder(valid(extra), 7), { statusCode: 400 });
+    assert.equal(h.calls.length, 0);
+  }
+});

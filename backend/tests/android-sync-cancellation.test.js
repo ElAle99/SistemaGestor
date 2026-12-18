@@ -32,6 +32,12 @@ test('HTTP cancellation fences late retries, preserves existing receipts and rej
   const cancelled=await request('/operations/cancel',op);assert.equal(cancelled.status,200);assert.equal(cancelled.body.cancelled,true);
   assert.deepEqual((await request('/operations',op)).body,cancelled.body);
   assert.equal((await request('/operations/cancel',{...op,baseVersion:'v2'})).status,409);
+  for(const kind of ['create-full','edit-intake','edit-repairs']){
+   const wire={...op,operationId:require('node:crypto').randomUUID(),kind,flow:'online-first'};
+   assert.equal((await request('/operations/cancel',wire)).body.cancelled,true);
+   assert.equal((await request('/operations',wire)).body.cancelled,true);
+   assert.equal((await request('/operations/cancel',{...wire,data:{changed:true}})).status,409);
+  }
   const committed={...op,operationId:require('node:crypto').randomUUID()};
   receipts.set(committed.operationId,{request_hash:protocol.version(committed),result:{operationId:committed.operationId,orderId:7,deleted:true}});
   assert.equal((await request('/operations/cancel',committed)).body.deleted,true);
