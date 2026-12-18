@@ -1,5 +1,3 @@
-const customerIdentity = require('./customerIdentity');
-const repairLines = require('./repairLines');
 const { pool } = require('../config/db');
 const cajaService = require('./cajaService');
 
@@ -79,9 +77,44 @@ function validateQuickOrder(data) {
     }
     order[key] = Number(value);
   }
-  const method = String(data.metodo_pago_anticipo ?? data.advancePaymentMethod ?? 'Efectivo').toLowerCase();
-  if (!['efectivo', 'transferencia', 'tarjeta'].includes(method)) throw invalid('Método de pago inválido.');
-  order.paymentMethod = method;
+  const repairs = ['partidas_reparacion', 'anticipos_servicios', 'autorizacion_cliente'].some(key => Object.hasOwn(data, key))
+    ? require('./repairLines') : null;
+  const primaryPrice = order.costo_estimado;
+  if (Object.hasOwn(data, 'partidas_reparacion')) {
+    order.repairLines = repairs.parse(data);
+    if (order.repairLines.length) order.costo_estimado = repairs.money(repairs.cents(primaryPrice ?? 0) + repairs.sum(order.repairLines));
+  }
+  const amounts = [primaryPrice, ...(order.repairLines || []).map(row => row.precio)];
+  if (Object.hasOwn(data, 'anticipos_servicios')) {
+    const deposits = data.anticipos_servicios;
+    if (!Array.isArray(deposits) || deposits.length !== amounts.length) throw invalid('Anticipos por servicio inválidos.');
+    const depositsInCents = deposits.map(repairs.cents);
+    if (depositsInCents.some((deposit, index) => deposit > repairs.cents(amounts[index] ?? 0)) ||
+        depositsInCents.reduce((sum, deposit) => sum + deposit, 0) !== repairs.cents(order.anticipo)) {
+      throw invalid('Los anticipos por servicio deben coincidir con el anticipo de la orden.');
+    }
+    order.anticipos_servicios = depositsInCents.map(repairs.money);
+  }
+  if (Object.hasOwn(data, 'autorizacion_cliente')) {
+    const signature = data.autorizacion_cliente?.firma_imagen;
+    if (primaryPrice === null || typeof signature !== 'string' || signature.length > 262144 ||
+        !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(signature)) {
+      throw invalid('La autorización requiere un precio y una firma PNG válida.');
+    }
+    const deposits = order.anticipos_servicios || [order.anticipo, ...amounts.slice(1).map(() => 0)];
+    if (deposits[0] > primaryPrice) throw invalid('El anticipo del servicio principal excede su precio.');
+    order.autorizacion_cliente = {
+      consentimiento_version: 1,
+      firma_imagen: signature,
+      servicios: [order.servicio_solicitado, ...(order.repairLines || []).map(row => row.descripcion)].map(
+        (descripcion, index) => ({ descripcion, precio: amounts[index], anticipo: deposits[index] })
+      )
+    };
+  }
+  const method = data.metodo_pago_anticipo ?? data.advancePaymentMethod ?? 'Efectivo';
+  const normalized = String(method).toLowerCase();
+  if (!['efectivo', 'transferencia', 'tarjeta'].includes(normalized)) throw invalid('Método de pago inválido.');
+  order.paymentMethod = normalized;
   if (order.anticipo > 0 && order.costo_estimado === null) throw invalid('Define el costo antes de recibir un anticipo.');
   if (order.anticipo > order.costo_estimado) throw invalid('El anticipo no puede ser mayor al costo.');
   order.clientId = data.clientId == null || data.clientId === '' ? null : Number(data.clientId);
@@ -90,9 +123,7 @@ function validateQuickOrder(data) {
 }
 
 async function createQuickOrder(data, usuarioId, negocioId = null) {
-  const lines = repairLines.parse(data);
-  const base = lines?.length ? repairLines.cents(data.costo_estimado ?? 0) : null;
-  const order = validateQuickOrder(base === null ? data : {...data,costo_estimado:repairLines.money(base+repairLines.sum(lines))});
+  const order = validateQuickOrder(data);
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
@@ -103,6 +134,7 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     await db.query('LOCK TABLE ordenes_servicio IN SHARE ROW EXCLUSIVE MODE');
     if (order.anticipo > 0) await cajaService.ensurePaymentAllowed({ metodo_pago: order.paymentMethod, monto: order.anticipo }, db);
 
+    const customerIdentity = require('./customerIdentity');
     const selectedId = customerIdentity.selectedId(data);
     const cliente = selectedId ? await customerIdentity.requireClient(db, selectedId) : (
       await db.query(`INSERT INTO clientes (nombre, telefono_principal, telefono_alternativo_1)
@@ -112,6 +144,7 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
     const year = new Date().getFullYear();
     const allocated = await db.query('SELECT allocate_order_folio($1) AS folio', [year]);
     const folio = allocated.rows[0].folio;
+    const additionalTotal = order.repairLines?.length ? require('./repairLines').sum(order.repairLines) / 100 : 0;
     const paidCents = Math.round(order.anticipo * 100);
     const totalCents = Math.round(order.costo_estimado * 100);
     const paymentStatus = paidCents > 0 && paidCents === totalCents ? 'Pagado' : 'Pendiente';
@@ -121,12 +154,18 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
        lock_type, lock_pin, lock_pass, lock_pattern, pin, password, patron, estado_pago, pagado_en)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,'Recibido',$13,$14,$15,$16,$17,$18,$16,$17,$18,$19::varchar,CASE WHEN $19::varchar = 'Pagado' THEN CURRENT_TIMESTAMP END) RETURNING *`,
     [folio, cliente.id, usuarioId, order.deviceType, order.brand, order.model, order.color,
-      order.falla_reportada, order.servicio_solicitado, order.costo_estimado, base === null ? order.costo_estimado || 0 : base/100,
+      order.falla_reportada, order.servicio_solicitado, order.costo_estimado, (order.costo_estimado || 0) - additionalTotal,
       order.anticipo, order.costo_estimado === null, order.costo_estimado === null ? 'Pendiente de presupuesto' : null,
       order.lock_type, order.lock_pin, order.lock_pass, order.lock_pattern, paymentStatus]);
     const created = result.rows[0];
-    await customerIdentity.saveContacts(db, created.id, data);
-    if(lines?.length) await repairLines.insert(db,created.id,usuarioId,lines);
+    if (['noticeName', 'noticePhone', 'deviceLinePhone'].some(key => Object.hasOwn(data, key))) {
+      await require('./customerIdentity').saveContacts(db, created.id, data);
+    }
+    if (order.repairLines?.length) await require('./repairLines').insert(db, created.id, usuarioId, order.repairLines);
+    if (order.autorizacion_cliente) {
+      await db.query('UPDATE ordenes_servicio SET firma_imagen = $1 WHERE id = $2',
+        [order.autorizacion_cliente.firma_imagen, created.id]);
+    }
     if (order.inspeccion_obs || order.acc_otro_text) {
       await db.query('UPDATE ordenes_servicio SET otros_insp = $1, accesorios_otros = $2 WHERE id = $3',
         [order.inspeccion_obs, order.acc_otro_text, created.id]);
@@ -144,7 +183,10 @@ async function createQuickOrder(data, usuarioId, negocioId = null) {
       descripcion: `Anticipo de orden ${folio}`, referencia_tipo: 'orden', referencia_id: created.id
     }, { client: db, lock: true, electronicOrderPayment: true });
     await db.query(`INSERT INTO auditoria_ordenes (orden_id, usuario_id, accion, detalle)
-      VALUES ($1, $2, 'crear', $3::jsonb)`, [created.id, usuarioId, JSON.stringify({ folio, origen: 'recepcion_rapida', anticipo: order.anticipo, costo: order.costo_estimado })]);
+      VALUES ($1, $2, 'crear', $3::jsonb)`, [created.id, usuarioId, JSON.stringify({ folio, origen: 'recepcion_rapida', anticipo: order.anticipo, costo: order.costo_estimado,
+        ...(order.anticipos_servicios ? { anticipos_servicios: order.anticipos_servicios } : {}),
+        ...(order.autorizacion_cliente ? { autorizacion_cliente: order.autorizacion_cliente } : {})
+      })]);
     await db.query('COMMIT');
     return { id: created.id, negocio_id: created.negocio_id, folio, status: 'Recibido', estado_pago: paymentStatus };
   } catch (error) {

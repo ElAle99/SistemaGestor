@@ -11,6 +11,8 @@ test('general order list omits secrets while authenticated detail preserves them
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../services/ordenService.js'), 'utf8'), {
     module, require(name) {
       if (name === '../config/db') return { pool: { query: async sql => ({ rows: sql.includes('SELECT o.*') ? [row] : [] }) } };
+      if (name === './customerIdentity' || name === './repairLines') return require('../services/'+name.slice(2));
+      if (name === '../config/tenantContext') return require(name);
       if (name === './cajaService') return {};
       if (name === './garantiaService') return { getGarantiaByOrderId: async () => null };
       throw new Error(name);
