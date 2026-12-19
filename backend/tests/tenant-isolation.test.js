@@ -53,7 +53,7 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
     await db.exec(read('db/migrations/20261014_rls_hardening.sql'));
     await db.exec(read('db/migrations/20261014_file_references.sql'));
     await db.exec(read('db/migrations/20261014_financial_references.sql'));
-    for (const file of ['operation-receipts.sql','repair-line-audit.sql','order-contacts.sql','cash-electronic-payments.sql']) {
+    for (const file of ['operation-receipts.sql','repair-line-audit.sql','order-contacts.sql','cash-electronic-payments.sql','cash-electronic-installments.sql']) {
       await db.exec(read('db/' + file));
     }
     await db.exec(`INSERT INTO negocios(id,nombre) VALUES(2,'Negocio B');
@@ -122,6 +122,13 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
       './customerIdentity':require('../services/customerIdentity')};
     const financialOrders=load('services/ordenService.js',dependencies);
     const quick=load('services/quickOrderService.js',dependencies);
+    const financialRouter=load('routes/ordenes.js',{express,'../middleware/auth':auth,'../services/ordenService':financialOrders,
+      '../services/operationReceipts':operations,'../middleware/rateLimit':{rateLimit:()=> (req,res,next)=>next()},
+      '../services/quickOrderService':{createQuickOrder:quick.createQuickOrder},'../services/catalogService':{},
+      '../config/tenantContext':require('../config/tenantContext')});
+    app.use('/financial',financialRouter);
+    await db.exec("INSERT INTO usuarios(id,negocio_id,username,password,rol,nombre,session_version) VALUES(3,1,'technician_test','test','TÃ©cnico','Técnico',1)");
+
     for(const actor of [1,2])await withTenant(actor,async()=>{
       const order=await quick.createQuickOrder({clientName:'Cliente nuevo '+actor,deviceType:'Celular',brand:'Marca',model:'Modelo',falla_reportada:'No carga',servicio_solicitado:'Reparar',costo_estimado:50,anticipo:0},actor,actor);
       assert.equal(Number(order.negocio_id),actor);
@@ -184,6 +191,32 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
       assert.equal(refunded.status,'Recibido');
       assert.deepEqual((await pool.query("SELECT tipo_movimiento,monto::text FROM caja_movimientos WHERE referencia_tipo='orden' AND referencia_id=$1 ORDER BY id",[paid.id])).rows,
         [{tipo_movimiento:'anticipo',monto:'1400.00'},{tipo_movimiento:'devolucion',monto:'350.00'}]);
+      const installmentOrder = await quick.createQuickOrder(orderData, user.id, user.negocio_id);
+      const installment = (monto_centavos, metodo_pago, key = uuid()) => {
+        const payload = { monto_centavos, metodo_pago };
+        return operations.runOnce(user, key, 'abono:' + installmentOrder.id, payload, () =>
+          financialOrders.addOrderPayment(installmentOrder.id, payload, user.id));
+      };
+      const installmentKey = uuid();
+      const [firstPayment, duplicatePayment] = await Promise.all([
+        installment(30000, 'Efectivo', installmentKey), installment(30000, 'Efectivo', installmentKey)
+      ]);
+      assert.equal(firstPayment.saldo_pendiente, 1100);
+      assert.equal(duplicatePayment.anticipo, 300);
+      assert.equal((await financialOrders.getPosOrderByFolio(installmentOrder.folio)).saldo_pendiente, 1100);
+      await assert.rejects(installment(30001, 'Efectivo', installmentKey), /otros datos/);
+      await assert.rejects(installment(110001, 'Efectivo'), /saldo/);
+      await assert.rejects(installment(-1, 'Efectivo'), /monto/);
+      await installment(10000, 'Transferencia');
+      const settled = await installment(100000, 'Tarjeta');
+      assert.equal(settled.estado_pago, 'Pagado');
+      assert.equal(settled.status, 'Recibido');
+      assert.equal(settled.saldo_pendiente, 0);
+      const summary = (await financialOrders.paymentSummary()).find(o=>o.id===Number(installmentOrder.id));
+      assert.equal(summary.anticipo, 1400);
+      assert.equal(summary.saldo_pendiente, 0);
+      assert.equal((await financialOrders.orderPayments(installmentOrder.id)).length, 3);
+      await assert.rejects(installment(1, 'Tarjeta'), /saldo/);
       for (const tipo_movimiento of ['entrada_manual','salida_manual']) {
         const nextKey = uuid();
         const payload = { usuario_id: user.id, tipo_movimiento, monto: 25, descripcion: 'Movimiento sintético' };
@@ -213,6 +246,33 @@ test('migration preserves Allfix configuration and history; HTTP, RLS, relations
       assert.equal(electronic.filter(row => row.tipo_movimiento === 'devolucion').length,2);
       assert.equal(await cajaService.getCajaActiva(),null);
     });
+    const apiOrder = await withTenant(1, () => quick.createQuickOrder({clientName:'Cliente API',deviceType:'Celular',brand:'Marca',
+      model:'Modelo',falla_reportada:'No carga',servicio_solicitado:'Reparar',costo_estimado:50},1,1));
+    const apiKey = require('node:crypto').randomUUID();
+    const sendPayment = (actor, key) => fetch(`http://127.0.0.1:${server.address().port}/financial/${apiOrder.id}/abonos`,{
+      method:'POST',headers:{Authorization:'Bearer '+actor,'Content-Type':'application/json',...(key?{'Idempotency-Key':key}:{})},
+      body:JSON.stringify({monto_centavos:5000,metodo_pago:'Transferencia'})
+    });
+    assert.equal((await sendPayment(3,apiKey)).status,403);
+    assert.equal((await sendPayment(2,apiKey)).status,404);
+    assert.equal((await sendPayment(1)).status,400);
+    for(let index=0;index<2;index++){
+      const response=await sendPayment(1,apiKey);
+      assert.equal(response.status,201);
+      const payment=await response.json();
+      assert.equal(payment.estado_pago,'Pagado');
+      assert.equal(payment.status,'Recibido');
+    }
+    await withTenant(1, async()=>{
+      const paymentEntries=await cajaService.getElectronicOrderPayments();
+      assert.equal(paymentEntries.filter(entry=>Number(entry.referencia_id)===Number(apiOrder.id)).length,1);
+    });
+    for (const actor of [1,2]) {
+      const history = await fetch('http://127.0.0.1:'+server.address().port+'/financial/'+apiOrder.id+'/abonos',
+        {headers:{Authorization:'Bearer '+actor}});
+      assert.equal(history.status,200);
+      assert.equal((await history.json()).length,actor===1 ? 1 : 0);
+    }
     await db.exec('ALTER ROLE sistema_gestor_tenant BYPASSRLS');
     await assert.rejects(initTenancy(pool.administrative),/privilegios inseguros/);
   }finally{if(server)await new Promise(resolve=>server.close(resolve));await pool.end();}

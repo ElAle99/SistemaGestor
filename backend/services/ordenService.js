@@ -1141,6 +1141,73 @@ async function replaceRepairLines(orderId, data, actor, approval) {
   });
 }
 
+async function paymentSummary() {
+  const {rows} = await pool.query(`
+    SELECT id, anticipo, estado_pago,
+      CASE WHEN estado_pago='Pagado' THEN 0 ELSE GREATEST(0, COALESCE(costo_real,costo_estimado,0)-COALESCE(anticipo,0)) END AS saldo_pendiente
+    FROM ordenes_servicio WHERE negocio_id=app_tenant_id()`);
+  return rows.map(row => ({id:Number(row.id), anticipo:Number(row.anticipo),
+    estado_pago:row.estado_pago, saldo_pendiente:Number(row.saldo_pendiente)}));
+}
+
+async function orderPayments(id) {
+  const { rows } = await pool.query(`
+    SELECT m.id, m.caja_id, m.monto, m.metodo_pago, m.created_at, m.tipo_movimiento,
+           m.usuario_id, u.nombre AS usuario_nombre
+    FROM (
+      SELECT id, caja_id, monto, metodo_pago, created_at, tipo_movimiento, usuario_id, negocio_id
+      FROM caja_movimientos WHERE negocio_id=app_tenant_id() AND referencia_tipo='orden' AND referencia_id=$1
+      UNION ALL
+      SELECT id, NULL, monto, metodo_pago, created_at, tipo_movimiento, usuario_id, negocio_id
+      FROM caja_pagos_electronicos WHERE negocio_id=app_tenant_id() AND referencia_tipo='orden' AND referencia_id=$1
+    ) m LEFT JOIN usuarios u ON u.negocio_id=m.negocio_id AND u.id=m.usuario_id
+    WHERE m.tipo_movimiento IN ('abono','anticipo','devolucion')
+    ORDER BY m.created_at DESC, m.id DESC`, [id]);
+  return rows;
+}
+
+async function addOrderPayment(orderId, data, actor) {
+  const invalid = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) throw invalid('Orden inválida.');
+  const amount = data?.monto_centavos;
+  const method = data?.metodo_pago;
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 9999999999 ||
+      !['Efectivo', 'Transferencia', 'Tarjeta'].includes(method)) throw invalid('Indica un monto y método válidos.');
+
+  return orderTransaction(async () => {
+    const { rows: [order] } = await pool.query(
+      'SELECT * FROM ordenes_servicio WHERE negocio_id = app_tenant_id() AND id = $1 FOR UPDATE', [orderId]);
+    if (!order) throw invalid('Orden no encontrada.', 404);
+    if (['Cancelado', 'Cerrado'].includes(order.estado)) throw invalid('La orden requiere una reapertura autorizada.');
+    const total = Math.round(Number(order.costo_real ?? order.costo_estimado) * 100);
+    const received = Math.round(Number(order.anticipo || 0) * 100);
+    const balance = total - received;
+    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(received) || received < 0 ||
+        order.estado_pago === 'Pagado' || amount > balance) {
+      throw invalid('El abono supera el saldo disponible. Actualiza la orden.');
+    }
+    const movement = await cajaService.registerMovimiento({
+      usuario_id: actor, tipo_movimiento: 'abono', metodo_pago: method, monto: amount / 100,
+      descripcion: `Abono de orden ${order.folio}`, referencia_tipo: 'orden', referencia_id: orderId
+    }, { client: pool, lock: true, electronicOrderPayment: true });
+    if (!movement) throw invalid('No se pudo registrar el movimiento de Caja.');
+
+    const fullyPaid = amount === balance;
+    const paymentState = fullyPaid ? 'Pagado' : 'Pendiente';
+    await pool.query(`UPDATE ordenes_servicio SET anticipo = $1, estado_pago = $2::text,
+      pagado_en = CASE WHEN $2::text = 'Pagado' THEN CURRENT_TIMESTAMP ELSE NULL END,
+      fecha_actualizacion = CURRENT_TIMESTAMP WHERE negocio_id = app_tenant_id() AND id = $3`,
+    [(received + amount) / 100, paymentState, orderId]);
+    await pool.query(`INSERT INTO auditoria_ordenes (orden_id, usuario_id, accion, detalle)
+      VALUES ($1, $2, 'editar', $3::jsonb)`, [orderId, actor, JSON.stringify({
+      operacion: 'abono', movimiento_id: movement.id, caja_id: movement.caja_id, monto: amount / 100,
+      metodo_pago: method, saldo_anterior: balance / 100, saldo: (balance - amount) / 100
+    })]);
+    return { id: orderId, status: order.estado, estado_pago: paymentState,
+      anticipo: (received + amount) / 100, saldo_pendiente: (balance - amount) / 100 };
+  });
+}
+
 async function changeAdditionalRepair(orderId, lineId, data, actor, approval) {
   const invalid = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
   if (![orderId, lineId].every(id => Number.isSafeInteger(id) && id > 0)) throw invalid('Reparación inválida.');
@@ -2590,6 +2657,7 @@ async function deleteEvento(id) {
 }
 
 module.exports = {
+  paymentSummary, orderPayments, addOrderPayment,
   editIntake,
   validateUserLogin,
   getAllUsuarios,

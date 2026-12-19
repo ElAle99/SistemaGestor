@@ -270,7 +270,7 @@ async function registerMovimiento(data = {}, options = {}) {
       err.statusCode = 400;
       throw err;
     }
-    if (options.electronicOrderPayment && data.referencia_tipo === 'orden' && ['anticipo', 'devolucion'].includes(type)) {
+    if (options.electronicOrderPayment && data.referencia_tipo === 'orden' && ['anticipo', 'abono', 'devolucion'].includes(type)) {
       const { rows } = await db.query(
         `INSERT INTO caja_pagos_electronicos
           (usuario_id, referencia_id, tipo_movimiento, metodo_pago, monto, descripcion)
