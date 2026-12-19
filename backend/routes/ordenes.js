@@ -135,6 +135,37 @@ router.post('/:id/reparaciones-adicionales', authMiddleware, async (req, res) =>
   }
 });
 
+router.get('/pagos/resumen', authMiddleware, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!['Administrador','Recepcionista'].includes(req.user.rol)) return res.sendStatus(403);
+  try { res.json(await ordenService.paymentSummary()); }
+  catch { res.status(500).json({error:'No se pudieron consultar los saldos.'}); }
+});
+
+router.get('/:id/abonos', authMiddleware, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!['Administrador', 'Recepcionista'].includes(req.user.rol)) return res.sendStatus(403);
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.sendStatus(400);
+  try { res.json(await ordenService.orderPayments(id)); }
+  catch { res.status(500).json({ error: 'No se pudo cargar el historial.' }); }
+});
+
+router.post('/:id/abonos', authMiddleware, async (req, res) => {
+  if (!['Administrador', 'Recepcionista'].includes(req.user.rol)) {
+    return res.status(403).json({ error: 'No tienes permiso para registrar abonos.' });
+  }
+  if (!req.get('Idempotency-Key')) return res.status(400).json({ error: 'Falta el identificador de operación.' });
+  try {
+    const id = Number(req.params.id);
+    const result = await createOnce(req, `orden.abono:${id}`, () =>
+      ordenService.addOrderPayment(id, req.body, req.user.id));
+    res.status(201).json(result);
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'No se pudo confirmar el abono. Reintenta el mismo envío.' });
+  }
+});
+
 router.post('/:id/reparaciones-adicionales/:lineId/cambio', authMiddleware, async (req, res) => {
   const roles = req.body?.action === 'cancel-refund' ? ['Administrador'] : req.body?.action === 'status'
     ? ['Administrador', 'Recepcionista', 'Técnico']
